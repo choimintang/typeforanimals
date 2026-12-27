@@ -10,7 +10,6 @@ local function getService(name)
 end
 
 local Players = getService("Players")
-local ReplicatedStorage = getService("ReplicatedStorage")
 local VirtualUser = getService("VirtualUser")
 local LocalPlayer = Players and Players.LocalPlayer or nil
 
@@ -136,19 +135,6 @@ local state = {
 	threads = {},
 	connections = {},
 	workers = {},
-	lastSeatJumpAt = 0,
-	scopeReachCache = nil,
-	scopeReachNextTry = 0,
-	sharedCache = {},
-	sharedNextTry = {},
-	herdBackoff = {},
-	huntNextShotAt = 0,
-	huntNeedLineWalk = false,
-	huntStats = {
-		shots = 0,
-		kills = 0,
-		refused = 0,
-	},
 	ui = {
 		rayfield = nil,
 		statusParagraph = nil,
@@ -225,28 +211,6 @@ local function checkOwnerWatchdog()
 	end
 end
 
-local function acquireOwner(ownerName, priority, maxHoldSeconds)
-	checkOwnerWatchdog()
-	local prio = clampNumber(priority, 0, 1000, 1)
-	local hold = clampNumber(maxHoldSeconds, 1, 60, 10)
-	if state.owner == "None" or state.owner == ownerName or prio > state.ownerPriority then
-		state.owner = ownerName
-		state.ownerPriority = prio
-		state.ownerExpiresAt = os.clock() + hold
-		return true
-	end
-	return false
-end
-
-local function renewOwner(ownerName, maxHoldSeconds)
-	if state.owner == ownerName then
-		local hold = clampNumber(maxHoldSeconds, 1, 60, 10)
-		state.ownerExpiresAt = os.clock() + hold
-		return true
-	end
-	return false
-end
-
 local function bumpToken(key)
 	local nextToken = (state.tokens[key] or 0) + 1
 	state.tokens[key] = nextToken
@@ -255,469 +219,6 @@ end
 
 local function isTokenValid(key, token)
 	return not state.destroyed and state.activeFeatures[key] == true and state.tokens[key] == token
-end
-
-local function sleepToken(key, token, duration)
-	local remaining = clampNumber(duration, 0, 60, 0)
-	while remaining > 0 do
-		if not isTokenValid(key, token) then
-			return false
-		end
-		local step = math.min(remaining, 0.15)
-		task.wait(step)
-		remaining = remaining - step
-	end
-	return isTokenValid(key, token)
-end
-
-local function exitSeatIfNeeded(hum)
-	if not config.seatGuard then
-		return true
-	end
-	if not hum.Sit and hum.SeatPart == nil then
-		return true
-	end
-	local now = os.clock()
-	if now - state.lastSeatJumpAt < 0.35 then
-		return false
-	end
-	state.lastSeatJumpAt = now
-	local okSit, sitErr = pcall(function()
-		hum.Sit = false
-	end)
-	if not okSit then
-		recordError("SeatExit", sitErr)
-	end
-	task.wait(0.12)
-	if not hum.Parent or hum.Health <= 0 then
-		return false
-	end
-	local okJump, jumpErr = pcall(function()
-		hum.Jump = true
-	end)
-	if not okJump then
-		recordError("SeatJump", jumpErr)
-	end
-	return not hum.Sit and hum.SeatPart == nil
-end
-
-local function walkToPosition(key, token, targetPos, arrivalRadius, ownerName)
-	if typeof(targetPos) ~= "Vector3" then
-		return false, "InvalidTarget"
-	end
-	if not (isFiniteNumber(targetPos.X) and isFiniteNumber(targetPos.Y) and isFiniteNumber(targetPos.Z)) then
-		return false, "NonFiniteTarget"
-	end
-	local radius = clampNumber(arrivalRadius, 1, 25, 4)
-	local moveTimeout = clampNumber(config.moveTimeout, 3, 15, CONFIG_DEFAULTS.moveTimeout)
-	local stuckWindow = clampNumber(config.stuckWindow, 0.6, 2.0, CONFIG_DEFAULTS.stuckWindow)
-	local maxRetries = math.floor(clampNumber(config.maxRetries, 1, 6, CONFIG_DEFAULTS.maxRetries) + 0.5)
-	local startChar, _, startHrp = getRig()
-	if not startChar or not startHrp then
-		return false, "NoRig"
-	end
-	local startTime = os.clock()
-	local lastIssueAt = 0
-	local lastGoal = nil
-	local stuckAnchorPos = startHrp.Position
-	local stuckAnchorTime = startTime
-	local retries = 0
-	local detourUntil = 0
-	local detourPos = nil
-	while isTokenValid(key, token) do
-		checkOwnerWatchdog()
-		if ownerName and state.owner ~= ownerName then
-			return false, "Preempted"
-		end
-		local char, hum, hrp = getRig()
-		if not char or char ~= startChar then
-			return false, "RigChanged"
-		end
-		local now = os.clock()
-		local pos = hrp.Position
-		if not (isFiniteNumber(pos.X) and isFiniteNumber(pos.Z)) then
-			return false, "InvalidRigPos"
-		end
-		if now - startTime >= moveTimeout then
-			pcall(function()
-				hum:MoveTo(pos)
-			end)
-			return false, "Timeout"
-		end
-		local dx = targetPos.X - pos.X
-		local dz = targetPos.Z - pos.Z
-		local horizDist = Vector3.new(dx, 0, dz).Magnitude
-		if horizDist <= radius then
-			return true, nil
-		end
-		if config.seatGuard and (hum.Sit or hum.SeatPart ~= nil) then
-			exitSeatIfNeeded(hum)
-			if not sleepToken(key, token, 0.1) then
-				return false, "Cancelled"
-			end
-			local nextChar, _, nextHrp = getRig()
-			if not nextChar or nextChar ~= startChar then
-				return false, "RigChanged"
-			end
-			lastIssueAt = 0
-			lastGoal = nil
-			stuckAnchorPos = nextHrp.Position
-			stuckAnchorTime = os.clock()
-			continue
-		end
-		local goal = targetPos
-		if detourPos and now < detourUntil then
-			goal = detourPos
-		elseif detourPos then
-			detourPos = nil
-			lastIssueAt = 0
-		end
-		local shouldIssue = lastGoal == nil or (goal - lastGoal).Magnitude > 2.5 or (now - lastIssueAt) >= 6
-		if shouldIssue then
-			local okMove, moveErr = pcall(function()
-				hum:MoveTo(goal)
-			end)
-			if not okMove then
-				return false, tostring(moveErr)
-			end
-			lastGoal = goal
-			lastIssueAt = now
-		end
-		if now - stuckAnchorTime >= stuckWindow then
-			local movedXZ = Vector3.new(pos.X - stuckAnchorPos.X, 0, pos.Z - stuckAnchorPos.Z).Magnitude
-			if movedXZ < 1.0 then
-				retries = retries + 1
-				if retries > maxRetries then
-					pcall(function()
-						hum:MoveTo(pos)
-					end)
-					return false, "Stuck"
-				end
-				local dir = horizDist > 0.001 and Vector3.new(dx, 0, dz).Unit or Vector3.new(0, 0, 1)
-				local side = Vector3.new(-dir.Z, 0, dir.X)
-				local sign = (retries % 2 == 1) and 1 or -1
-				detourPos = pos + side * (sign * 5)
-				detourUntil = now + 0.55
-				pcall(function()
-					hum.Jump = true
-				end)
-				lastIssueAt = 0
-				lastGoal = nil
-			end
-			stuckAnchorPos = pos
-			stuckAnchorTime = now
-		end
-		if ownerName then
-			renewOwner(ownerName, math.max(moveTimeout, 5))
-		end
-		if not sleepToken(key, token, 0.15) then
-			return false, "Cancelled"
-		end
-	end
-	return false, "Cancelled"
-end
-
-local function getPlayerGui()
-	if not LocalPlayer then
-		return nil
-	end
-	local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-	if gui and gui.Parent then
-		return gui
-	end
-	return nil
-end
-
-local function getTyperTool(char)
-	if not LocalPlayer then
-		return nil
-	end
-	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
-	local containers = {}
-	if typeof(char) == "Instance" and char.Parent then
-		table.insert(containers, char)
-	end
-	if typeof(backpack) == "Instance" and backpack.Parent then
-		table.insert(containers, backpack)
-	end
-	for _, container in ipairs(containers) do
-		for _, child in ipairs(container:GetChildren()) do
-			if child:IsA("Tool") and child:FindFirstChild("Handle") and child:GetAttribute("TypeId") ~= nil then
-				return child
-			end
-		end
-	end
-	return nil
-end
-
-local function getSharedModule(moduleName, allowWait)
-	if typeof(moduleName) ~= "string" or moduleName == "" then
-		return nil
-	end
-	local cached = state.sharedCache[moduleName]
-	if typeof(cached) == "table" then
-		return cached
-	end
-	if not ReplicatedStorage then
-		return nil
-	end
-	local nextTry = state.sharedNextTry[moduleName] or 0
-	if os.clock() < nextTry then
-		return nil
-	end
-	local sharedFolder = ReplicatedStorage:FindFirstChild("Shared")
-	if not sharedFolder and allowWait then
-		sharedFolder = ReplicatedStorage:WaitForChild("Shared", 5)
-	end
-	if not sharedFolder then
-		state.sharedNextTry[moduleName] = os.clock() + 5
-		return nil
-	end
-	local mod = sharedFolder:FindFirstChild(moduleName)
-	if not mod and allowWait then
-		mod = sharedFolder:WaitForChild(moduleName, 5)
-	end
-	if not mod or not mod:IsA("ModuleScript") then
-		state.sharedNextTry[moduleName] = os.clock() + 5
-		return nil
-	end
-	local okReq, result = pcall(require, mod)
-	if not okReq or typeof(result) ~= "table" then
-		state.sharedNextTry[moduleName] = os.clock() + 30
-		recordError("Shared:" .. moduleName, result)
-		return nil
-	end
-	state.sharedCache[moduleName] = result
-	return result
-end
-
-local function getScopeReach(allowWait)
-	local result = getSharedModule("ScopeReach", allowWait)
-	if typeof(result) == "table" then
-		state.scopeReachCache = result
-		return result
-	end
-	state.scopeReachNextTry = state.sharedNextTry["ScopeReach"] or (os.clock() + 5)
-	return nil
-end
-
-local function getRemote(remoteName, allowWait)
-	if not ReplicatedStorage or typeof(remoteName) ~= "string" or remoteName == "" then
-		return nil
-	end
-	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-	if not remotes and allowWait then
-		remotes = ReplicatedStorage:WaitForChild("Remotes", 5)
-	end
-	if not remotes then
-		return nil
-	end
-	local rem = remotes:FindFirstChild(remoteName)
-	if not rem and allowWait then
-		rem = remotes:WaitForChild(remoteName, 5)
-	end
-	if rem and rem:IsA("RemoteEvent") then
-		return rem
-	end
-	return nil
-end
-
-local function getHerdShotGap()
-	local herd = getSharedModule("Herd", false)
-	local base = (herd and isFiniteNumber(herd.ShotCooldown)) and herd.ShotCooldown or 0.3
-	return math.max(base + 0.05, 0.35)
-end
-
-local function getScopeLeash()
-	local tv = getSharedModule("TypeVisuals", false)
-	local scope = tv and tv.Scope
-	if scope and isFiniteNumber(scope.Leash) then
-		return scope.Leash
-	end
-	return 6
-end
-
-local function getAutoCatchGap()
-	local perks = getSharedModule("Perks", false)
-	if perks and isFiniteNumber(perks.AutoGap) then
-		return perks.AutoGap
-	end
-	return 12
-end
-
-local function isWorldEventActive()
-	local worldEvent = getSharedModule("WorldEvent", false)
-	if worldEvent and typeof(worldEvent.active) == "function" then
-		local ok, active = pcall(worldEvent.active)
-		if ok and typeof(active) == "boolean" then
-			return active
-		end
-	end
-	return ReplicatedStorage ~= nil and ReplicatedStorage:GetAttribute("WorldEventActive") == true
-end
-
-local function getTutorialProgress()
-	local tutorial = getSharedModule("Tutorial", false)
-	local attrName = (tutorial and typeof(tutorial.Attribute) == "string") and tutorial.Attribute or "Tutorial"
-	local doneValue = (tutorial and isFiniteNumber(tutorial.Done)) and tutorial.Done or 8
-	local raw = LocalPlayer and LocalPlayer:GetAttribute(attrName) or nil
-	local step = isFiniteNumber(raw) and raw or 0
-	local stepName = nil
-	if tutorial and typeof(tutorial.Steps) == "table" and step >= 1 then
-		local entry = tutorial.Steps[step]
-		if typeof(entry) == "string" then
-			stepName = entry
-		end
-	end
-	return step, doneValue, stepName
-end
-
-local function getMaxEquippedEstimate()
-	if not LocalPlayer then
-		return nil
-	end
-	local eggs = getSharedModule("Eggs", false)
-	if eggs and typeof(eggs.maxEquipped) == "function" then
-		local ok, maxEq = pcall(eggs.maxEquipped, LocalPlayer)
-		if ok and isFiniteNumber(maxEq) then
-			return maxEq
-		end
-	end
-	return nil
-end
-
-local function getScopePointsAndZoom()
-	local tv = getSharedModule("TypeVisuals", false)
-	local scope = tv and tv.Scope
-	local ptsAttr = (scope and typeof(scope.PointsAttribute) == "string") and scope.PointsAttribute or "ScopePoints"
-	local pts = LocalPlayer and LocalPlayer:GetAttribute(ptsAttr) or nil
-	local zoom = LocalPlayer and LocalPlayer:GetAttribute("ScopeZoom") or nil
-	if not isFiniteNumber(zoom) and isFiniteNumber(pts) and tv and typeof(tv.scopeZoom) == "function" then
-		local ok, computed = pcall(tv.scopeZoom, pts)
-		if ok and isFiniteNumber(computed) then
-			zoom = computed
-		end
-	end
-	return isFiniteNumber(pts) and pts or nil, isFiniteNumber(zoom) and zoom or nil
-end
-
-local function getActiveWeatherText()
-	local weather = getSharedModule("Weather", false)
-	if weather and typeof(weather.current) == "function" then
-		local ok, cur = pcall(weather.current)
-		if ok and typeof(cur) == "table" and typeof(cur.Name) == "string" then
-			if typeof(cur.Mutation) == "string" and cur.Mutation ~= "" then
-				return cur.Name .. " (" .. cur.Mutation .. ")"
-			end
-			return cur.Name
-		end
-	end
-	local ov = ReplicatedStorage and ReplicatedStorage:GetAttribute("WeatherOverride") or nil
-	if typeof(ov) == "string" and ov ~= "" then
-		return ov
-	end
-	return "None"
-end
-
-local function getNearestLineSpot(pos, allowWait)
-	if typeof(pos) ~= "Vector3" then
-		return nil
-	end
-	local reach = getScopeReach(allowWait == true)
-	if not reach or typeof(reach.lines) ~= "function" or typeof(reach.lineOf) ~= "function" then
-		return nil
-	end
-	local okLines, lines = pcall(reach.lines)
-	if not okLines or typeof(lines) ~= "table" then
-		return nil
-	end
-	local bestDist = math.huge
-	local bestPart = nil
-	for _, part in lines do
-		if typeof(part) == "Instance" and part:IsA("BasePart") and part.Parent then
-			local dist = (part.Position - pos).Magnitude
-			if dist < bestDist then
-				bestDist = dist
-				bestPart = part
-			end
-		end
-	end
-	if not bestPart then
-		return nil
-	end
-	local okSpot, spot = pcall(reach.lineOf, bestPart)
-	if okSpot and typeof(spot) == "Vector3" then
-		return spot
-	end
-	return nil
-end
-
-local function isCutsceneActive()
-	local gui = getPlayerGui()
-	if not gui then
-		return false
-	end
-	local screen = gui:FindFirstChild("ScopeShotScene")
-	if screen and screen:IsA("ScreenGui") then
-		return screen.Enabled == true
-	end
-	return false
-end
-
-local function getHerdModels()
-	local folder = workspace:FindFirstChild("HerdView")
-	if typeof(folder) ~= "Instance" then
-		return {}, false
-	end
-	local models = {}
-	for _, child in ipairs(folder:GetChildren()) do
-		if child:IsA("Model") and child:GetAttribute("HerdId") ~= nil then
-			local hitbox = child:FindFirstChild("Hitbox")
-			if hitbox and hitbox:IsA("BasePart") then
-				table.insert(models, child)
-			end
-		end
-	end
-	return models, true
-end
-
-local function getBatch1Snapshot(char)
-	local tool = getTyperTool(char)
-	local models, herdFound = getHerdModels()
-	local typingHunt = LocalPlayer and LocalPlayer:GetAttribute("TypingHunt") == true or false
-	local afkTraining = LocalPlayer and LocalPlayer:GetAttribute("AfkTraining") == true or false
-	local passAutoCatch = LocalPlayer and LocalPlayer:GetAttribute("PassAutoCatch") == true or false
-	local autoCatchOff = LocalPlayer and LocalPlayer:GetAttribute("AutoCatchOff") == true or false
-	local cutscene = isCutsceneActive()
-	local worldEvent = isWorldEventActive()
-	local tutStep, tutDone = getTutorialProgress()
-	local _, zoom = getScopePointsAndZoom()
-	local mode = "Free"
-	if worldEvent then
-		mode = "Event"
-	elseif cutscene then
-		mode = "Shot"
-	elseif typingHunt then
-		mode = "Type"
-	elseif afkTraining then
-		mode = "AFK"
-	end
-	local autoCatchState = "Locked"
-	if passAutoCatch then
-		autoCatchState = autoCatchOff and "Off" or "On"
-	end
-	return {
-		hasTool = tool ~= nil,
-		typeId = tool and tool:GetAttribute("TypeId") or nil,
-		herdFolderFound = herdFound,
-		herdCount = #models,
-		veiled = herdFound and #models == 0 and typingHunt,
-		mode = mode,
-		autoCatchState = autoCatchState,
-		tutStep = tutStep,
-		tutDone = tutDone,
-		scopeZoom = zoom,
-	}
 end
 
 local function countActiveFeatures()
@@ -760,26 +261,15 @@ local function setFeatureEnabled(key, enabled, label)
 		local worker = state.workers[key]
 		if typeof(worker) == "function" then
 			setStatus("Running: " .. label)
-			local finished = false
-			local thread = task.spawn(function()
+			state.threads[key] = task.spawn(function()
 				local okRun, runErr = pcall(worker, token)
 				if not okRun then
 					recordError("Worker:" .. key, runErr)
 				end
-				releaseOwner(key)
-				finished = true
 				if state.tokens[key] == token then
 					state.threads[key] = nil
-					if not okRun then
-						setStatus("Error: " .. label)
-					elseif countActiveFeatures() == 0 then
-						setStatus("Idle")
-					end
 				end
 			end)
-			if not finished and state.tokens[key] == token then
-				state.threads[key] = thread
-			end
 		else
 			setStatus("UI ready (awaiting " .. label .. " logic)")
 		end
@@ -814,7 +304,7 @@ local function stopAllFeatures(updateUi)
 end
 
 local function formatMainStatus()
-	local char, hum = getRig()
+	local _, hum = getRig()
 	local rigText = "Dead / Missing"
 	if hum then
 		local hp = isFiniteNumber(hum.Health) and math.floor(hum.Health + 0.5) or 0
@@ -822,29 +312,11 @@ local function formatMainStatus()
 		local seatState = hum.Sit and " | Seated" or ""
 		rigText = tostring(hp) .. "/" .. tostring(maxHp) .. seatState
 	end
-	local snap = getBatch1Snapshot(char)
-	local herdText = "N/A"
-	if snap.veiled then
-		herdText = "Veil"
-	elseif snap.herdFolderFound then
-		herdText = tostring(snap.herdCount)
-	end
-	local zoomText = isFiniteNumber(snap.scopeZoom) and string.format("%.1f", snap.scopeZoom) or "N/A"
-	local tutText = tostring(snap.tutStep) .. "/" .. tostring(snap.tutDone)
-	local batch1Text = table.concat({
-		"Tool:" .. (snap.hasTool and ("#" .. tostring(snap.typeId)) or "None"),
-		"Herd:" .. herdText,
-		"Mode:" .. snap.mode,
-		"Auto:" .. snap.autoCatchState,
-		"Zoom:" .. zoomText,
-		"Tut:" .. tutText,
-	}, " | ")
 	return table.concat({
 		"State: " .. state.status,
 		"Active Loops: " .. tostring(countActiveFeatures()),
 		"Owner: " .. state.owner,
 		"Rig: " .. rigText,
-		"Batch1: " .. batch1Text,
 		"Last Action: " .. state.lastAction,
 		"Last Error: " .. state.lastError,
 	}, "\n")
@@ -862,64 +334,13 @@ local function formatDiagStatus()
 			boundWorkers = boundWorkers + 1
 		end
 	end
-	local eventAttr = ReplicatedStorage and ReplicatedStorage:GetAttribute("EventId") or nil
-	local zoomCapAttr = ReplicatedStorage and ReplicatedStorage:GetAttribute("ZoomCap") or nil
-	local pts = getScopePointsAndZoom()
-	local penMax = getMaxEquippedEstimate()
-	local huntText = tostring(state.huntStats.shots) .. "/" .. tostring(state.huntStats.kills) .. "/" .. tostring(state.huntStats.refused)
-	local gapsText = string.format("%.2fs", getHerdShotGap()) .. " | AutoGap: " .. tostring(getAutoCatchGap()) .. "s"
 	return table.concat({
 		"Session: " .. tostring(state.sessionToken),
 		"Connections: " .. tostring(#state.connections),
 		"Bound Workers: " .. tostring(boundWorkers) .. "/" .. tostring(#FEATURE_SPECS),
-		"Hunt (S/K/R): " .. huntText,
-		"ShotGap: " .. gapsText,
-		"ScopeReach: " .. (state.scopeReachCache ~= nil and "Loaded" or "Idle"),
-		"ScopePts: " .. (pts ~= nil and tostring(pts) or "N/A") .. " | ZoomCap: " .. (zoomCapAttr ~= nil and tostring(zoomCapAttr) or "None"),
-		"PenMax: " .. (penMax ~= nil and tostring(penMax) or "N/A") .. " | Weather: " .. getActiveWeatherText(),
-		"WorldEvent: " .. (isWorldEventActive() and "ON" or "OFF") .. " | EventId: " .. (eventAttr ~= nil and tostring(eventAttr) or "None"),
 		"Owner Watchdog: " .. ownerRemain,
 		"Errors: " .. tostring(state.errorCount),
 	}, "\n")
-end
-
-local function createStatusDisplay(tab, title, initialContent)
-	if typeof(tab) ~= "table" then
-		return nil
-	end
-	if typeof(tab.CreateParagraph) == "function" then
-		local okPara, para = pcall(function()
-			return tab:CreateParagraph({
-				Title = title,
-				Content = initialContent,
-			})
-		end)
-		if okPara and typeof(para) == "table" and typeof(para.Set) == "function" then
-			return {
-				set = function(nextTitle, nextContent)
-					para:Set({
-						Title = nextTitle,
-						Content = nextContent,
-					})
-				end,
-			}
-		end
-		recordError("ParagraphFallback:" .. tostring(title), para)
-	end
-	if typeof(tab.CreateLabel) == "function" then
-		local okLabel, label = pcall(function()
-			return tab:CreateLabel(tostring(title) .. "\n" .. tostring(initialContent))
-		end)
-		if okLabel and typeof(label) == "table" and typeof(label.Set) == "function" then
-			return {
-				set = function(nextTitle, nextContent)
-					label:Set(tostring(nextTitle) .. "\n" .. tostring(nextContent))
-				end,
-			}
-		end
-		recordError("LabelFallback:" .. tostring(title), label)
-	end
-	return nil
 end
 
 local function refreshStatusUi(force)
@@ -963,12 +384,9 @@ local function loadRayfield()
 	if not okHttp or typeof(body) ~= "string" or body == "" then
 		return nil, "HTTP fetch failed: " .. tostring(body)
 	end
-	if typeof(loadstring) ~= "function" then
-		return nil, "loadstring unavailable"
-	end
-	local okCompile, chunk, compileErr = pcall(loadstring, body)
-	if not okCompile or typeof(chunk) ~= "function" then
-		return nil, "Compile failed: " .. tostring(okCompile and compileErr or chunk)
+	local chunk, compileErr = loadstring(body)
+	if typeof(chunk) ~= "function" then
+		return nil, "Compile failed: " .. tostring(compileErr)
 	end
 	local okRun, lib = pcall(chunk)
 	if not okRun or typeof(lib) ~= "table" or typeof(lib.CreateWindow) ~= "function" then
@@ -1064,13 +482,6 @@ local function unloadScript()
 			end
 		end
 	end
-	state.sharedCache = {}
-	state.sharedNextTry = {}
-	state.scopeReachCache = nil
-	state.scopeReachNextTry = 0
-	state.herdBackoff = {}
-	state.huntNextShotAt = 0
-	state.huntNeedLineWalk = false
 	local rf = state.ui.rayfield
 	state.ui.rayfield = nil
 	state.ui.statusParagraph = nil
@@ -1090,250 +501,10 @@ if envTable then
 	envTable[INSTANCE_KEY] = unloadScript
 end
 
-local function matchesTargetFilter(model)
-	if config.targetMode ~= "Name Filter" then
-		return true
-	end
-	local filter = typeof(config.targetFilter) == "string" and config.targetFilter:match("^%s*(.-)%s*$") or ""
-	if filter == "" then
-		return true
-	end
-	local needle = string.lower(filter)
-	local attrName = model:GetAttribute("Animal")
-	if typeof(attrName) == "string" and string.find(string.lower(attrName), needle, 1, true) then
-		return true
-	end
-	return string.find(string.lower(model.Name), needle, 1, true) ~= nil
-end
-
-local function pruneHerdBackoff(now)
-	for herdId, untilTime in pairs(state.herdBackoff) do
-		if now >= untilTime then
-			state.herdBackoff[herdId] = nil
-		end
-	end
-end
-
-local function pickHuntTarget(hrpPos)
-	local models, found = getHerdModels()
-	if not found then
-		return nil, nil, nil, "NoHerdView"
-	end
-	if #models == 0 then
-		if LocalPlayer and LocalPlayer:GetAttribute("TypingHunt") == true then
-			return nil, nil, nil, "Veiled"
-		end
-		return nil, nil, nil, "Empty"
-	end
-	local now = os.clock()
-	pruneHerdBackoff(now)
-	local reach = getScopeReach(false)
-	local canShootFn = (reach and typeof(reach.canShoot) == "function") and reach.canShoot or nil
-	local bestModel = nil
-	local bestHitbox = nil
-	local bestHerdId = nil
-	local bestDist = math.huge
-	for _, model in ipairs(models) do
-		local herdId = model:GetAttribute("HerdId")
-		if herdId == nil or (state.herdBackoff[herdId] and now < state.herdBackoff[herdId]) then
-			continue
-		end
-		if not matchesTargetFilter(model) then
-			continue
-		end
-		local hitbox = model:FindFirstChild("Hitbox")
-		if not hitbox or not hitbox:IsA("BasePart") or not hitbox.Parent then
-			continue
-		end
-		local pos = hitbox.Position
-		if not (isFiniteNumber(pos.X) and isFiniteNumber(pos.Y) and isFiniteNumber(pos.Z)) then
-			continue
-		end
-		if canShootFn and LocalPlayer then
-			local okShoot, allowed = pcall(canShootFn, LocalPlayer, pos.Z)
-			if okShoot and allowed == false then
-				continue
-			end
-		end
-		local dist = Vector3.new(pos.X - hrpPos.X, 0, pos.Z - hrpPos.Z).Magnitude
-		if dist < bestDist then
-			bestDist = dist
-			bestModel = model
-			bestHitbox = hitbox
-			bestHerdId = herdId
-		end
-	end
-	if not bestModel then
-		return nil, nil, nil, "NoTarget"
-	end
-	return bestModel, bestHitbox, bestHerdId, nil
-end
-
-local function huntWorker(token)
-	local herdShoot = getRemote("HerdShoot", true)
-	if not herdShoot then
-		setStatus("Auto Hunt: Missing HerdShoot")
-		setLastAction("Remotes.HerdShoot not found")
-		recordError("AutoHunt", "Missing Remotes.HerdShoot")
-		return
-	end
-	local shotFx = getRemote("ShotFx", false)
-	getScopeReach(true)
-	while isTokenValid("autoHunt", token) do
-		if isWorldEventActive() then
-			releaseOwner("autoHunt")
-			setStatus("Auto Hunt: Paused (World Event)")
-			if not sleepToken("autoHunt", token, 0.5) then
-				return
-			end
-			continue
-		end
-		if LocalPlayer and LocalPlayer:GetAttribute("AfkTraining") == true then
-			releaseOwner("autoHunt")
-			setStatus("Auto Hunt: In AFK Training")
-			if not sleepToken("autoHunt", token, 0.75) then
-				return
-			end
-			continue
-		end
-		local now = os.clock()
-		if now < state.huntNextShotAt then
-			local waitDur = math.min(state.huntNextShotAt - now, 1.0)
-			if not sleepToken("autoHunt", token, waitDur) then
-				return
-			end
-			continue
-		end
-		local char, hum, hrp = getRig()
-		if not char or not hum or not hrp then
-			releaseOwner("autoHunt")
-			setStatus("Auto Hunt: Waiting rig")
-			if not sleepToken("autoHunt", token, 0.35) then
-				return
-			end
-			continue
-		end
-		local tool = getTyperTool(char)
-		if not tool then
-			releaseOwner("autoHunt")
-			setStatus("Auto Hunt: No keyboard tool")
-			if not sleepToken("autoHunt", token, 0.75) then
-				return
-			end
-			continue
-		end
-		if not acquireOwner("autoHunt", 30, 12) then
-			setStatus("Auto Hunt: Waiting owner")
-			if not sleepToken("autoHunt", token, 0.25) then
-				return
-			end
-			continue
-		end
-		if tool.Parent ~= char then
-			local okEquip, equipErr = pcall(function()
-				hum:EquipTool(tool)
-			end)
-			if not okEquip then
-				recordError("AutoHuntEquip", equipErr)
-			end
-			if not sleepToken("autoHunt", token, 0.15) then
-				releaseOwner("autoHunt")
-				return
-			end
-			char, hum, hrp = getRig()
-			if not char or not hum or not hrp then
-				releaseOwner("autoHunt")
-				continue
-			end
-		end
-		local leash = getScopeLeash()
-		local lineSpot = getNearestLineSpot(hrp.Position, false)
-		if lineSpot then
-			local lineDist = Vector3.new(lineSpot.X - hrp.Position.X, 0, lineSpot.Z - hrp.Position.Z).Magnitude
-			if state.huntNeedLineWalk or lineDist > math.max(leash - 0.5, 2) then
-				setStatus("Auto Hunt: Walking to line")
-				local arrived, moveErr = walkToPosition("autoHunt", token, lineSpot, math.min(math.max(leash - 2, 2), 4), "autoHunt")
-				if not isTokenValid("autoHunt", token) then
-					releaseOwner("autoHunt")
-					return
-				end
-				if arrived then
-					state.huntNeedLineWalk = false
-				else
-					setLastAction("Line walk: " .. tostring(moveErr))
-					releaseOwner("autoHunt")
-					if not sleepToken("autoHunt", token, 0.4) then
-						return
-					end
-					continue
-				end
-				char, hum, hrp = getRig()
-				if not char or not hum or not hrp then
-					releaseOwner("autoHunt")
-					continue
-				end
-			end
-		end
-		if isWorldEventActive() then
-			releaseOwner("autoHunt")
-			continue
-		end
-		local targetModel, targetHitbox, herdId, pickErr = pickHuntTarget(hrp.Position)
-		if not targetModel or not targetHitbox or herdId == nil then
-			releaseOwner("autoHunt")
-			if pickErr == "Veiled" then
-				setStatus("Auto Hunt: Herd veiled (TypingHunt)")
-			elseif pickErr == "NoHerdView" then
-				setStatus("Auto Hunt: No HerdView")
-			else
-				setStatus("Auto Hunt: Scanning")
-			end
-			if not sleepToken("autoHunt", token, 0.25) then
-				return
-			end
-			continue
-		end
-		if not (targetModel.Parent and targetHitbox.Parent) then
-			releaseOwner("autoHunt")
-			continue
-		end
-		local hitPos = targetHitbox.Position
-		if shotFx then
-			local okFx, fxErr = pcall(function()
-				shotFx:FireServer(hitPos)
-			end)
-			if not okFx then
-				recordError("ShotFx", fxErr)
-			end
-		end
-		local okFire, fireErr = pcall(function()
-			herdShoot:FireServer(herdId, false)
-		end)
-		local minGap = getHerdShotGap()
-		local shotDelay = math.max(clampNumber(config.huntDelay, 0.1, 3.0, CONFIG_DEFAULTS.huntDelay), minGap)
-		if okFire then
-			state.huntStats.shots = state.huntStats.shots + 1
-			state.herdBackoff[herdId] = os.clock() + math.max(minGap, 0.6)
-			state.huntNextShotAt = os.clock() + shotDelay
-			setStatus("Auto Hunt: Shooting #" .. tostring(herdId))
-			setLastAction("HerdShoot #" .. tostring(herdId))
-		else
-			recordError("HerdShoot", fireErr)
-			state.huntNextShotAt = os.clock() + 0.5
-		end
-		releaseOwner("autoHunt")
-		if not sleepToken("autoHunt", token, shotDelay) then
-			return
-		end
-	end
-end
-
-state.workers.autoHunt = huntWorker
-
 local Window = Rayfield:CreateWindow({
 	Name = "TypeHunt Automation",
 	LoadingTitle = "TypeHunt Automation",
-	LoadingSubtitle = "Batch 1 Patched",
+	LoadingSubtitle = "UI Shell",
 	ConfigurationSaving = {
 		Enabled = true,
 		FolderName = "TypeHuntAutomation",
@@ -1344,7 +515,10 @@ local Window = Rayfield:CreateWindow({
 
 local MainTab = Window:CreateTab("Main")
 MainTab:CreateSection("Status")
-state.ui.statusParagraph = createStatusDisplay(MainTab, "Live Status", formatMainStatus())
+state.ui.statusParagraph = MainTab:CreateParagraph({
+	Title = "Live Status",
+	Content = formatMainStatus(),
+})
 
 MainTab:CreateSection("Core Controls")
 registerControl("AutoHunt", MainTab:CreateToggle({
@@ -1683,7 +857,10 @@ registerControl("EventInterval", EventsTab:CreateSlider({
 
 local SafetyTab = Window:CreateTab("Safety")
 SafetyTab:CreateSection("Status")
-state.ui.diagParagraph = createStatusDisplay(SafetyTab, "Diagnostics", formatDiagStatus())
+state.ui.diagParagraph = SafetyTab:CreateParagraph({
+	Title = "Diagnostics",
+	Content = formatDiagStatus(),
+})
 
 SafetyTab:CreateSection("Core Controls")
 registerControl("AntiAfk", SafetyTab:CreateToggle({
@@ -1842,76 +1019,6 @@ if LocalPlayer then
 	end))
 end
 
-local listenerSession = state.sessionToken
-if ReplicatedStorage then
-	trackConnection(ReplicatedStorage:GetAttributeChangedSignal("WorldEventActive"):Connect(function()
-		if state.destroyed or listenerSession ~= state.sessionToken then
-			return
-		end
-		if ReplicatedStorage:GetAttribute("WorldEventActive") == true then
-			setLastAction("World Event active")
-		else
-			setLastAction("World Event ended")
-		end
-	end))
-end
-task.spawn(function()
-	local herdKill = getRemote("HerdKill", true)
-	if state.destroyed or listenerSession ~= state.sessionToken then
-		return
-	end
-	if herdKill then
-		trackConnection(herdKill.OnClientEvent:Connect(function(herdId, userId, animalName, sizeScale, mutation, mystery, sellOrPetId, faces, typed, seen, odds)
-			if state.destroyed or listenerSession ~= state.sessionToken then
-				return
-			end
-			if herdId ~= nil then
-				state.herdBackoff[herdId] = os.clock() + 8
-			end
-			if LocalPlayer and userId == LocalPlayer.UserId then
-				state.huntStats.kills = state.huntStats.kills + 1
-				local label = tostring(animalName or "?")
-				if typeof(mutation) == "string" and mutation ~= "" then
-					label = mutation .. " " .. label
-				end
-				if isFiniteNumber(odds) and odds > 0 then
-					label = label .. " (1/" .. tostring(math.round(odds)) .. ")"
-				end
-				setLastAction("Caught: " .. label)
-			end
-		end))
-	end
-	local herdRefused = getRemote("HerdRefused", true)
-	if state.destroyed or listenerSession ~= state.sessionToken then
-		return
-	end
-	if herdRefused then
-		trackConnection(herdRefused.OnClientEvent:Connect(function(herdId, reason)
-			if state.destroyed or listenerSession ~= state.sessionToken then
-				return
-			end
-			state.huntStats.refused = state.huntStats.refused + 1
-			local r = tostring(reason or "Unknown")
-			if r == "Wait" then
-				state.huntNextShotAt = math.max(state.huntNextShotAt, os.clock() + getHerdShotGap())
-			elseif r == "Line" or r == "Far" then
-				state.huntNeedLineWalk = true
-				state.huntNextShotAt = math.max(state.huntNextShotAt, os.clock() + 0.5)
-			elseif r == "Event" or r == "Tutorial" or r == "Loading" then
-				state.huntNextShotAt = math.max(state.huntNextShotAt, os.clock() + 1.5)
-			elseif herdId ~= nil and (r == "Gone" or r == "Yours" or r == "Reserved") then
-				local lockSec = 4
-				local herd = getSharedModule("Herd", false)
-				if herd and isFiniteNumber(herd.KillLock) then
-					lockSec = herd.KillLock
-				end
-				state.herdBackoff[herdId] = os.clock() + lockSec
-			end
-			setLastAction("Refused #" .. tostring(herdId) .. ": " .. r)
-		end))
-	end
-end)
-
 local okLoad, loadErr = pcall(function()
 	Rayfield:LoadConfiguration()
 end)
@@ -1931,4 +1038,4 @@ state.threads.statusLoop = task.spawn(function()
 	end
 end)
 
-safeNotify("Loaded", "Batch 1 ready (AutoHunt bound)", 3)
+safeNotify("Loaded", "UI shell ready (features unbound)", 3)
