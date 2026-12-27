@@ -569,6 +569,27 @@ local function pruneIdMap(map, now)
 	end
 end
 
+local function matchesTargetFilter(eggs, animalName)
+	if State.TargetFilter == "All Animals" then
+		return true
+	end
+	if type(eggs.tierOf) ~= "function" or type(eggs.TierRank) ~= "table" then
+		return false
+	end
+	local tierOk, tier = pcall(eggs.tierOf, animalName)
+	if not tierOk or type(tier) ~= "string" then
+		return false
+	end
+	local rank = eggs.TierRank[tier] or 0
+	local rareRank = eggs.TierRank.Rare or 3
+	if State.TargetFilter == "Rare Only" then
+		return rank >= rareRank
+	elseif State.TargetFilter == "Non-Rare Only" then
+		return rank < rareRank
+	end
+	return true
+end
+
 local function findBestTarget()
 	local herdView = workspace:FindFirstChild("HerdView")
 	if herdView == nil then
@@ -598,6 +619,9 @@ local function findBestTarget()
 		end
 		local animalOk, isAnimal = pcall(eggs.isAnimal, child.Name)
 		if not animalOk or isAnimal ~= true then
+			continue
+		end
+		if not matchesTargetFilter(eggs, child.Name) then
 			continue
 		end
 		local pivotOk, pivot = pcall(child.GetPivot, child)
@@ -638,10 +662,6 @@ local function fireAtTarget()
 	local now = os.clock()
 	pruneIdMap(Runtime.PendingIds, now)
 	pruneIdMap(Runtime.SkipIds, now)
-	if State.TargetFilter ~= "All Animals" then
-		setStatus("Paused: Filter needs Eggs.lua tier dump")
-		return 0.5
-	end
 	if now < Runtime.NextShotAt then
 		return math.clamp(Runtime.NextShotAt - now, 0.05, 0.25)
 	end
@@ -659,6 +679,7 @@ local function fireAtTarget()
 		return 0.05
 	end
 	local autoMode = State.HuntMode == "TypeHunt (Instant)"
+	local useLucky = State.LuckySwitch == true
 	if not autoMode then
 		local fxOk, fxErr = pcall(function()
 			Runtime.Remotes.ShotFx:FireServer(hitPos)
@@ -671,7 +692,7 @@ local function fireAtTarget()
 		if autoMode then
 			Runtime.Remotes.HerdShoot:FireServer(herdId, false, true)
 		else
-			Runtime.Remotes.HerdShoot:FireServer(herdId, false)
+			Runtime.Remotes.HerdShoot:FireServer(herdId, useLucky)
 		end
 	end)
 	if not shootOk then
@@ -682,11 +703,7 @@ local function fireAtTarget()
 	local extra = clampNumber(State.ExtraShotDelay, 0, 2, Defaults.ExtraShotDelay)
 	Runtime.PendingIds[herdId] = now + 3
 	Runtime.NextShotAt = os.clock() + herd.ShotCooldown + 0.05 + extra
-	if State.LuckySwitch then
-		setStatus(string.format("Shot %s (Lucky pending) | Caught: %d", targetModel.Name, Runtime.CaughtCount))
-	else
-		setStatus(string.format("Shot %s | Caught: %d", targetModel.Name, Runtime.CaughtCount))
-	end
+	setStatus(string.format("Shot %s%s | Caught: %d", targetModel.Name, (not autoMode and useLucky) and " [Lucky]" or "", Runtime.CaughtCount))
 	return 0.05
 end
 
@@ -954,6 +971,16 @@ Runtime.Elements.LuckySwitch = HuntTab:CreateToggle({
 	Flag = "LuckySwitch",
 	Callback = function(value)
 		State.LuckySwitch = value == true
+		local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+		local luckyRemote = remotes and remotes:FindFirstChild("LuckyTypeSwitch")
+		if luckyRemote ~= nil and luckyRemote:IsA("RemoteEvent") then
+			local ok, err = pcall(function()
+				luckyRemote:FireServer(State.LuckySwitch)
+			end)
+			if not ok then
+				warn("HuntHub LuckyTypeSwitch failed: " .. tostring(err))
+			end
+		end
 	end,
 })
 
@@ -1091,7 +1118,7 @@ SettingsTab:CreateButton({
 })
 
 SettingsTab:CreateSection("Build Info")
-SettingsTab:CreateLabel("Batch 2 Partial | Hunt_4 wired")
+SettingsTab:CreateLabel("Batch 2 | Hunt + Eggs + Lucky wired")
 
 local weConn = ReplicatedStorage:GetAttributeChangedSignal(getWorldEventAttrName()):Connect(function()
 	if not Runtime.Unloaded then
