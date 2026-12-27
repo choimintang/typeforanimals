@@ -927,11 +927,11 @@ local function refreshStatusUi(force)
 		return
 	end
 	local statusPara = state.ui.statusParagraph
-	if typeof(statusPara) == "table" and typeof(statusPara.set) == "function" then
+	if typeof(statusPara) == "table" and typeof(statusPara.Set) == "function" then
 		local nextStatus = formatMainStatus()
 		if force or nextStatus ~= state.ui.lastStatusText then
 			local okSet, setErr = pcall(function()
-				statusPara.set("Live Status", nextStatus)
+				statusPara:Set({ Title = "Live Status", Content = nextStatus })
 			end)
 			if okSet then
 				state.ui.lastStatusText = nextStatus
@@ -941,11 +941,11 @@ local function refreshStatusUi(force)
 		end
 	end
 	local diagPara = state.ui.diagParagraph
-	if typeof(diagPara) == "table" and typeof(diagPara.set) == "function" then
+	if typeof(diagPara) == "table" and typeof(diagPara.Set) == "function" then
 		local nextDiag = formatDiagStatus()
 		if force or nextDiag ~= state.ui.lastDiagText then
 			local okDiag, diagErr = pcall(function()
-				diagPara.set("Diagnostics", nextDiag)
+				diagPara:Set({ Title = "Diagnostics", Content = nextDiag })
 			end)
 			if okDiag then
 				state.ui.lastDiagText = nextDiag
