@@ -883,16 +883,55 @@ local function formatDiagStatus()
 	}, "\n")
 end
 
+local function createStatusDisplay(tab, title, initialContent)
+	if typeof(tab) ~= "table" then
+		return nil
+	end
+	if typeof(tab.CreateParagraph) == "function" then
+		local okPara, para = pcall(function()
+			return tab:CreateParagraph({
+				Title = title,
+				Content = initialContent,
+			})
+		end)
+		if okPara and typeof(para) == "table" and typeof(para.Set) == "function" then
+			return {
+				set = function(nextTitle, nextContent)
+					para:Set({
+						Title = nextTitle,
+						Content = nextContent,
+					})
+				end,
+			}
+		end
+		recordError("ParagraphFallback:" .. tostring(title), para)
+	end
+	if typeof(tab.CreateLabel) == "function" then
+		local okLabel, label = pcall(function()
+			return tab:CreateLabel(tostring(title) .. "\n" .. tostring(initialContent))
+		end)
+		if okLabel and typeof(label) == "table" and typeof(label.Set) == "function" then
+			return {
+				set = function(nextTitle, nextContent)
+					label:Set(tostring(nextTitle) .. "\n" .. tostring(nextContent))
+				end,
+			}
+		end
+		recordError("LabelFallback:" .. tostring(title), label)
+	end
+	return nil
+end
+
 local function refreshStatusUi(force)
 	if state.destroyed then
 		return
 	end
 	local statusPara = state.ui.statusParagraph
-	if typeof(statusPara) == "table" and typeof(statusPara.Set) == "function" then
+	if typeof(statusPara) == "table" and typeof(statusPara.set) == "function" then
 		local nextStatus = formatMainStatus()
 		if force or nextStatus ~= state.ui.lastStatusText then
 			local okSet, setErr = pcall(function()
-				statusPara:Set({ Title = "Live Status", Content = nextStatus })
+				statusPara.set("Live Status", nextStatus)
 			end)
 			if okSet then
 				state.ui.lastStatusText = nextStatus
@@ -902,11 +941,11 @@ local function refreshStatusUi(force)
 		end
 	end
 	local diagPara = state.ui.diagParagraph
-	if typeof(diagPara) == "table" and typeof(diagPara.Set) == "function" then
+	if typeof(diagPara) == "table" and typeof(diagPara.set) == "function" then
 		local nextDiag = formatDiagStatus()
 		if force or nextDiag ~= state.ui.lastDiagText then
 			local okDiag, diagErr = pcall(function()
-				diagPara:Set({ Title = "Diagnostics", Content = nextDiag })
+				diagPara.set("Diagnostics", nextDiag)
 			end)
 			if okDiag then
 				state.ui.lastDiagText = nextDiag
@@ -1305,10 +1344,7 @@ local Window = Rayfield:CreateWindow({
 
 local MainTab = Window:CreateTab("Main")
 MainTab:CreateSection("Status")
-state.ui.statusParagraph = MainTab:CreateParagraph({
-	Title = "Live Status",
-	Content = formatMainStatus(),
-})
+state.ui.statusParagraph = createStatusDisplay(MainTab, "Live Status", formatMainStatus())
 
 MainTab:CreateSection("Core Controls")
 registerControl("AutoHunt", MainTab:CreateToggle({
@@ -1647,10 +1683,7 @@ registerControl("EventInterval", EventsTab:CreateSlider({
 
 local SafetyTab = Window:CreateTab("Safety")
 SafetyTab:CreateSection("Status")
-state.ui.diagParagraph = SafetyTab:CreateParagraph({
-	Title = "Diagnostics",
-	Content = formatDiagStatus(),
-})
+state.ui.diagParagraph = createStatusDisplay(SafetyTab, "Diagnostics", formatDiagStatus())
 
 SafetyTab:CreateSection("Core Controls")
 registerControl("AntiAfk", SafetyTab:CreateToggle({
