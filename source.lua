@@ -10,6 +10,7 @@ local function getService(name)
 end
 
 local Players = getService("Players")
+local ReplicatedStorage = getService("ReplicatedStorage")
 local VirtualUser = getService("VirtualUser")
 local LocalPlayer = Players and Players.LocalPlayer or nil
 
@@ -135,6 +136,9 @@ local state = {
 	threads = {},
 	connections = {},
 	workers = {},
+	lastSeatJumpAt = 0,
+	scopeReachCache = nil,
+	scopeReachNextTry = 0,
 	ui = {
 		rayfield = nil,
 		statusParagraph = nil,
@@ -211,6 +215,28 @@ local function checkOwnerWatchdog()
 	end
 end
 
+local function acquireOwner(ownerName, priority, maxHoldSeconds)
+	checkOwnerWatchdog()
+	local prio = clampNumber(priority, 0, 1000, 1)
+	local hold = clampNumber(maxHoldSeconds, 1, 60, 10)
+	if state.owner == "None" or state.owner == ownerName or prio > state.ownerPriority then
+		state.owner = ownerName
+		state.ownerPriority = prio
+		state.ownerExpiresAt = os.clock() + hold
+		return true
+	end
+	return false
+end
+
+local function renewOwner(ownerName, maxHoldSeconds)
+	if state.owner == ownerName then
+		local hold = clampNumber(maxHoldSeconds, 1, 60, 10)
+		state.ownerExpiresAt = os.clock() + hold
+		return true
+	end
+	return false
+end
+
 local function bumpToken(key)
 	local nextToken = (state.tokens[key] or 0) + 1
 	state.tokens[key] = nextToken
@@ -219,6 +245,328 @@ end
 
 local function isTokenValid(key, token)
 	return not state.destroyed and state.activeFeatures[key] == true and state.tokens[key] == token
+end
+
+local function sleepToken(key, token, duration)
+	local remaining = clampNumber(duration, 0, 60, 0)
+	while remaining > 0 do
+		if not isTokenValid(key, token) then
+			return false
+		end
+		local step = math.min(remaining, 0.15)
+		task.wait(step)
+		remaining = remaining - step
+	end
+	return isTokenValid(key, token)
+end
+
+local function exitSeatIfNeeded(hum)
+	if not config.seatGuard then
+		return true
+	end
+	if not hum.Sit and hum.SeatPart == nil then
+		return true
+	end
+	local now = os.clock()
+	if now - state.lastSeatJumpAt < 0.35 then
+		return false
+	end
+	state.lastSeatJumpAt = now
+	local okSit, sitErr = pcall(function()
+		hum.Sit = false
+	end)
+	if not okSit then
+		recordError("SeatExit", sitErr)
+	end
+	task.wait(0.12)
+	if not hum.Parent or hum.Health <= 0 then
+		return false
+	end
+	local okJump, jumpErr = pcall(function()
+		hum.Jump = true
+	end)
+	if not okJump then
+		recordError("SeatJump", jumpErr)
+	end
+	return not hum.Sit and hum.SeatPart == nil
+end
+
+local function walkToPosition(key, token, targetPos, arrivalRadius, ownerName)
+	if typeof(targetPos) ~= "Vector3" then
+		return false, "InvalidTarget"
+	end
+	if not (isFiniteNumber(targetPos.X) and isFiniteNumber(targetPos.Y) and isFiniteNumber(targetPos.Z)) then
+		return false, "NonFiniteTarget"
+	end
+	local radius = clampNumber(arrivalRadius, 1, 25, 4)
+	local moveTimeout = clampNumber(config.moveTimeout, 3, 15, CONFIG_DEFAULTS.moveTimeout)
+	local stuckWindow = clampNumber(config.stuckWindow, 0.6, 2.0, CONFIG_DEFAULTS.stuckWindow)
+	local maxRetries = math.floor(clampNumber(config.maxRetries, 1, 6, CONFIG_DEFAULTS.maxRetries) + 0.5)
+	local startChar, _, startHrp = getRig()
+	if not startChar or not startHrp then
+		return false, "NoRig"
+	end
+	local startTime = os.clock()
+	local lastIssueAt = 0
+	local lastGoal = nil
+	local stuckAnchorPos = startHrp.Position
+	local stuckAnchorTime = startTime
+	local retries = 0
+	local detourUntil = 0
+	local detourPos = nil
+	while isTokenValid(key, token) do
+		checkOwnerWatchdog()
+		if ownerName and state.owner ~= ownerName then
+			return false, "Preempted"
+		end
+		local char, hum, hrp = getRig()
+		if not char or char ~= startChar then
+			return false, "RigChanged"
+		end
+		local now = os.clock()
+		local pos = hrp.Position
+		if not (isFiniteNumber(pos.X) and isFiniteNumber(pos.Z)) then
+			return false, "InvalidRigPos"
+		end
+		if now - startTime >= moveTimeout then
+			pcall(function()
+				hum:MoveTo(pos)
+			end)
+			return false, "Timeout"
+		end
+		local dx = targetPos.X - pos.X
+		local dz = targetPos.Z - pos.Z
+		local horizDist = Vector3.new(dx, 0, dz).Magnitude
+		if horizDist <= radius then
+			return true, nil
+		end
+		if config.seatGuard and (hum.Sit or hum.SeatPart ~= nil) then
+			exitSeatIfNeeded(hum)
+			if not sleepToken(key, token, 0.1) then
+				return false, "Cancelled"
+			end
+			local nextChar, _, nextHrp = getRig()
+			if not nextChar or nextChar ~= startChar then
+				return false, "RigChanged"
+			end
+			lastIssueAt = 0
+			lastGoal = nil
+			stuckAnchorPos = nextHrp.Position
+			stuckAnchorTime = os.clock()
+			continue
+		end
+		local goal = targetPos
+		if detourPos and now < detourUntil then
+			goal = detourPos
+		elseif detourPos then
+			detourPos = nil
+			lastIssueAt = 0
+		end
+		local shouldIssue = lastGoal == nil or (goal - lastGoal).Magnitude > 2.5 or (now - lastIssueAt) >= 6
+		if shouldIssue then
+			local okMove, moveErr = pcall(function()
+				hum:MoveTo(goal)
+			end)
+			if not okMove then
+				return false, tostring(moveErr)
+			end
+			lastGoal = goal
+			lastIssueAt = now
+		end
+		if now - stuckAnchorTime >= stuckWindow then
+			local movedXZ = Vector3.new(pos.X - stuckAnchorPos.X, 0, pos.Z - stuckAnchorPos.Z).Magnitude
+			if movedXZ < 1.0 then
+				retries = retries + 1
+				if retries > maxRetries then
+					pcall(function()
+						hum:MoveTo(pos)
+					end)
+					return false, "Stuck"
+				end
+				local dir = horizDist > 0.001 and Vector3.new(dx, 0, dz).Unit or Vector3.new(0, 0, 1)
+				local side = Vector3.new(-dir.Z, 0, dir.X)
+				local sign = (retries % 2 == 1) and 1 or -1
+				detourPos = pos + side * (sign * 5)
+				detourUntil = now + 0.55
+				pcall(function()
+					hum.Jump = true
+				end)
+				lastIssueAt = 0
+				lastGoal = nil
+			end
+			stuckAnchorPos = pos
+			stuckAnchorTime = now
+		end
+		if ownerName then
+			renewOwner(ownerName, math.max(moveTimeout, 5))
+		end
+		if not sleepToken(key, token, 0.15) then
+			return false, "Cancelled"
+		end
+	end
+	return false, "Cancelled"
+end
+
+local function getPlayerGui()
+	if not LocalPlayer then
+		return nil
+	end
+	local gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if gui and gui.Parent then
+		return gui
+	end
+	return nil
+end
+
+local function getTyperTool(char)
+	if not LocalPlayer then
+		return nil
+	end
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	local containers = {}
+	if typeof(char) == "Instance" and char.Parent then
+		table.insert(containers, char)
+	end
+	if typeof(backpack) == "Instance" and backpack.Parent then
+		table.insert(containers, backpack)
+	end
+	for _, container in ipairs(containers) do
+		for _, child in ipairs(container:GetChildren()) do
+			if child:IsA("Tool") and child:FindFirstChild("Handle") and child:GetAttribute("TypeId") ~= nil then
+				return child
+			end
+		end
+	end
+	return nil
+end
+
+local function getScopeReach(allowWait)
+	if typeof(state.scopeReachCache) == "table" then
+		return state.scopeReachCache
+	end
+	if not ReplicatedStorage then
+		return nil
+	end
+	local now = os.clock()
+	if now < state.scopeReachNextTry then
+		return nil
+	end
+	local sharedFolder = ReplicatedStorage:FindFirstChild("Shared")
+	if not sharedFolder and allowWait then
+		sharedFolder = ReplicatedStorage:WaitForChild("Shared", 5)
+	end
+	if not sharedFolder then
+		state.scopeReachNextTry = now + 5
+		return nil
+	end
+	local reachMod = sharedFolder:FindFirstChild("ScopeReach")
+	if not reachMod and allowWait then
+		reachMod = sharedFolder:WaitForChild("ScopeReach", 5)
+	end
+	if not reachMod or not reachMod:IsA("ModuleScript") then
+		state.scopeReachNextTry = now + 5
+		return nil
+	end
+	local okReq, result = pcall(require, reachMod)
+	if not okReq or typeof(result) ~= "table" then
+		state.scopeReachNextTry = now + 5
+		recordError("ScopeReach", result)
+		return nil
+	end
+	state.scopeReachCache = result
+	return result
+end
+
+local function getNearestLineSpot(pos, allowWait)
+	if typeof(pos) ~= "Vector3" then
+		return nil
+	end
+	local reach = getScopeReach(allowWait == true)
+	if not reach or typeof(reach.lines) ~= "function" or typeof(reach.lineOf) ~= "function" then
+		return nil
+	end
+	local okLines, lines = pcall(reach.lines)
+	if not okLines or typeof(lines) ~= "table" then
+		return nil
+	end
+	local bestDist = math.huge
+	local bestPart = nil
+	for _, part in lines do
+		if typeof(part) == "Instance" and part:IsA("BasePart") and part.Parent then
+			local dist = (part.Position - pos).Magnitude
+			if dist < bestDist then
+				bestDist = dist
+				bestPart = part
+			end
+		end
+	end
+	if not bestPart then
+		return nil
+	end
+	local okSpot, spot = pcall(reach.lineOf, bestPart)
+	if okSpot and typeof(spot) == "Vector3" then
+		return spot
+	end
+	return nil
+end
+
+local function isCutsceneActive()
+	local gui = getPlayerGui()
+	if not gui then
+		return false
+	end
+	local screen = gui:FindFirstChild("ScopeShotScene")
+	if screen and screen:IsA("ScreenGui") then
+		return screen.Enabled == true
+	end
+	return false
+end
+
+local function getHerdModels()
+	local folder = workspace:FindFirstChild("HerdView")
+	if typeof(folder) ~= "Instance" then
+		return {}, false
+	end
+	local models = {}
+	for _, child in ipairs(folder:GetChildren()) do
+		if child:IsA("Model") and child:GetAttribute("HerdId") ~= nil then
+			local hitbox = child:FindFirstChild("Hitbox")
+			if hitbox and hitbox:IsA("BasePart") then
+				table.insert(models, child)
+			end
+		end
+	end
+	return models, true
+end
+
+local function getBatch1Snapshot(char)
+	local tool = getTyperTool(char)
+	local models, herdFound = getHerdModels()
+	local typingHunt = LocalPlayer and LocalPlayer:GetAttribute("TypingHunt") == true or false
+	local afkTraining = LocalPlayer and LocalPlayer:GetAttribute("AfkTraining") == true or false
+	local passAutoCatch = LocalPlayer and LocalPlayer:GetAttribute("PassAutoCatch") == true or false
+	local autoCatchOff = LocalPlayer and LocalPlayer:GetAttribute("AutoCatchOff") == true or false
+	local cutscene = isCutsceneActive()
+	local mode = "Free"
+	if cutscene then
+		mode = "Shot"
+	elseif typingHunt then
+		mode = "Type"
+	elseif afkTraining then
+		mode = "AFK"
+	end
+	local autoCatchState = "Locked"
+	if passAutoCatch then
+		autoCatchState = autoCatchOff and "Off" or "On"
+	end
+	return {
+		hasTool = tool ~= nil,
+		typeId = tool and tool:GetAttribute("TypeId") or nil,
+		herdFolderFound = herdFound,
+		herdCount = #models,
+		mode = mode,
+		autoCatchState = autoCatchState,
+	}
 end
 
 local function countActiveFeatures()
@@ -261,15 +609,26 @@ local function setFeatureEnabled(key, enabled, label)
 		local worker = state.workers[key]
 		if typeof(worker) == "function" then
 			setStatus("Running: " .. label)
-			state.threads[key] = task.spawn(function()
+			local finished = false
+			local thread = task.spawn(function()
 				local okRun, runErr = pcall(worker, token)
 				if not okRun then
 					recordError("Worker:" .. key, runErr)
 				end
+				releaseOwner(key)
+				finished = true
 				if state.tokens[key] == token then
 					state.threads[key] = nil
+					if not okRun then
+						setStatus("Error: " .. label)
+					elseif countActiveFeatures() == 0 then
+						setStatus("Idle")
+					end
 				end
 			end)
+			if not finished and state.tokens[key] == token then
+				state.threads[key] = thread
+			end
 		else
 			setStatus("UI ready (awaiting " .. label .. " logic)")
 		end
@@ -304,7 +663,7 @@ local function stopAllFeatures(updateUi)
 end
 
 local function formatMainStatus()
-	local _, hum = getRig()
+	local char, hum = getRig()
 	local rigText = "Dead / Missing"
 	if hum then
 		local hp = isFiniteNumber(hum.Health) and math.floor(hum.Health + 0.5) or 0
@@ -312,11 +671,20 @@ local function formatMainStatus()
 		local seatState = hum.Sit and " | Seated" or ""
 		rigText = tostring(hp) .. "/" .. tostring(maxHp) .. seatState
 	end
+	local snap = getBatch1Snapshot(char)
+	local herdText = snap.herdFolderFound and tostring(snap.herdCount) or "N/A"
+	local batch1Text = table.concat({
+		"Tool:" .. (snap.hasTool and ("#" .. tostring(snap.typeId)) or "None"),
+		"Herd:" .. herdText,
+		"Mode:" .. snap.mode,
+		"Auto:" .. snap.autoCatchState,
+	}, " | ")
 	return table.concat({
 		"State: " .. state.status,
 		"Active Loops: " .. tostring(countActiveFeatures()),
 		"Owner: " .. state.owner,
 		"Rig: " .. rigText,
+		"Batch1: " .. batch1Text,
 		"Last Action: " .. state.lastAction,
 		"Last Error: " .. state.lastError,
 	}, "\n")
@@ -334,10 +702,15 @@ local function formatDiagStatus()
 			boundWorkers = boundWorkers + 1
 		end
 	end
+	local eventAttr = ReplicatedStorage and ReplicatedStorage:GetAttribute("EventId") or nil
+	local zoomCapAttr = ReplicatedStorage and ReplicatedStorage:GetAttribute("ZoomCap") or nil
 	return table.concat({
 		"Session: " .. tostring(state.sessionToken),
 		"Connections: " .. tostring(#state.connections),
 		"Bound Workers: " .. tostring(boundWorkers) .. "/" .. tostring(#FEATURE_SPECS),
+		"ScopeReach: " .. (state.scopeReachCache ~= nil and "Loaded" or "Idle"),
+		"EventId: " .. (eventAttr ~= nil and tostring(eventAttr) or "None"),
+		"ZoomCap: " .. (zoomCapAttr ~= nil and tostring(zoomCapAttr) or "None"),
 		"Owner Watchdog: " .. ownerRemain,
 		"Errors: " .. tostring(state.errorCount),
 	}, "\n")
@@ -384,9 +757,12 @@ local function loadRayfield()
 	if not okHttp or typeof(body) ~= "string" or body == "" then
 		return nil, "HTTP fetch failed: " .. tostring(body)
 	end
-	local chunk, compileErr = loadstring(body)
-	if typeof(chunk) ~= "function" then
-		return nil, "Compile failed: " .. tostring(compileErr)
+	if typeof(loadstring) ~= "function" then
+		return nil, "loadstring unavailable"
+	end
+	local okCompile, chunk, compileErr = pcall(loadstring, body)
+	if not okCompile or typeof(chunk) ~= "function" then
+		return nil, "Compile failed: " .. tostring(okCompile and compileErr or chunk)
 	end
 	local okRun, lib = pcall(chunk)
 	if not okRun or typeof(lib) ~= "table" or typeof(lib.CreateWindow) ~= "function" then
