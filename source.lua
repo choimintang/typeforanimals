@@ -139,6 +139,16 @@ local state = {
 	lastSeatJumpAt = 0,
 	scopeReachCache = nil,
 	scopeReachNextTry = 0,
+	sharedCache = {},
+	sharedNextTry = {},
+	herdBackoff = {},
+	huntNextShotAt = 0,
+	huntNeedLineWalk = false,
+	huntStats = {
+		shots = 0,
+		kills = 0,
+		refused = 0,
+	},
 	ui = {
 		rayfield = nil,
 		statusParagraph = nil,
@@ -440,15 +450,19 @@ local function getTyperTool(char)
 	return nil
 end
 
-local function getScopeReach(allowWait)
-	if typeof(state.scopeReachCache) == "table" then
-		return state.scopeReachCache
+local function getSharedModule(moduleName, allowWait)
+	if typeof(moduleName) ~= "string" or moduleName == "" then
+		return nil
+	end
+	local cached = state.sharedCache[moduleName]
+	if typeof(cached) == "table" then
+		return cached
 	end
 	if not ReplicatedStorage then
 		return nil
 	end
-	local now = os.clock()
-	if now < state.scopeReachNextTry then
+	local nextTry = state.sharedNextTry[moduleName] or 0
+	if os.clock() < nextTry then
 		return nil
 	end
 	local sharedFolder = ReplicatedStorage:FindFirstChild("Shared")
@@ -456,25 +470,153 @@ local function getScopeReach(allowWait)
 		sharedFolder = ReplicatedStorage:WaitForChild("Shared", 5)
 	end
 	if not sharedFolder then
-		state.scopeReachNextTry = now + 5
+		state.sharedNextTry[moduleName] = os.clock() + 5
 		return nil
 	end
-	local reachMod = sharedFolder:FindFirstChild("ScopeReach")
-	if not reachMod and allowWait then
-		reachMod = sharedFolder:WaitForChild("ScopeReach", 5)
+	local mod = sharedFolder:FindFirstChild(moduleName)
+	if not mod and allowWait then
+		mod = sharedFolder:WaitForChild(moduleName, 5)
 	end
-	if not reachMod or not reachMod:IsA("ModuleScript") then
-		state.scopeReachNextTry = now + 5
+	if not mod or not mod:IsA("ModuleScript") then
+		state.sharedNextTry[moduleName] = os.clock() + 5
 		return nil
 	end
-	local okReq, result = pcall(require, reachMod)
+	local okReq, result = pcall(require, mod)
 	if not okReq or typeof(result) ~= "table" then
-		state.scopeReachNextTry = now + 5
-		recordError("ScopeReach", result)
+		state.sharedNextTry[moduleName] = os.clock() + 30
+		recordError("Shared:" .. moduleName, result)
 		return nil
 	end
-	state.scopeReachCache = result
+	state.sharedCache[moduleName] = result
 	return result
+end
+
+local function getScopeReach(allowWait)
+	local result = getSharedModule("ScopeReach", allowWait)
+	if typeof(result) == "table" then
+		state.scopeReachCache = result
+		return result
+	end
+	state.scopeReachNextTry = state.sharedNextTry["ScopeReach"] or (os.clock() + 5)
+	return nil
+end
+
+local function getRemote(remoteName, allowWait)
+	if not ReplicatedStorage or typeof(remoteName) ~= "string" or remoteName == "" then
+		return nil
+	end
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	if not remotes and allowWait then
+		remotes = ReplicatedStorage:WaitForChild("Remotes", 5)
+	end
+	if not remotes then
+		return nil
+	end
+	local rem = remotes:FindFirstChild(remoteName)
+	if not rem and allowWait then
+		rem = remotes:WaitForChild(remoteName, 5)
+	end
+	if rem and rem:IsA("RemoteEvent") then
+		return rem
+	end
+	return nil
+end
+
+local function getHerdShotGap()
+	local herd = getSharedModule("Herd", false)
+	local base = (herd and isFiniteNumber(herd.ShotCooldown)) and herd.ShotCooldown or 0.3
+	return math.max(base + 0.05, 0.35)
+end
+
+local function getScopeLeash()
+	local tv = getSharedModule("TypeVisuals", false)
+	local scope = tv and tv.Scope
+	if scope and isFiniteNumber(scope.Leash) then
+		return scope.Leash
+	end
+	return 6
+end
+
+local function getAutoCatchGap()
+	local perks = getSharedModule("Perks", false)
+	if perks and isFiniteNumber(perks.AutoGap) then
+		return perks.AutoGap
+	end
+	return 12
+end
+
+local function isWorldEventActive()
+	local worldEvent = getSharedModule("WorldEvent", false)
+	if worldEvent and typeof(worldEvent.active) == "function" then
+		local ok, active = pcall(worldEvent.active)
+		if ok and typeof(active) == "boolean" then
+			return active
+		end
+	end
+	return ReplicatedStorage ~= nil and ReplicatedStorage:GetAttribute("WorldEventActive") == true
+end
+
+local function getTutorialProgress()
+	local tutorial = getSharedModule("Tutorial", false)
+	local attrName = (tutorial and typeof(tutorial.Attribute) == "string") and tutorial.Attribute or "Tutorial"
+	local doneValue = (tutorial and isFiniteNumber(tutorial.Done)) and tutorial.Done or 8
+	local raw = LocalPlayer and LocalPlayer:GetAttribute(attrName) or nil
+	local step = isFiniteNumber(raw) and raw or 0
+	local stepName = nil
+	if tutorial and typeof(tutorial.Steps) == "table" and step >= 1 then
+		local entry = tutorial.Steps[step]
+		if typeof(entry) == "string" then
+			stepName = entry
+		end
+	end
+	return step, doneValue, stepName
+end
+
+local function getMaxEquippedEstimate()
+	if not LocalPlayer then
+		return nil
+	end
+	local eggs = getSharedModule("Eggs", false)
+	if eggs and typeof(eggs.maxEquipped) == "function" then
+		local ok, maxEq = pcall(eggs.maxEquipped, LocalPlayer)
+		if ok and isFiniteNumber(maxEq) then
+			return maxEq
+		end
+	end
+	return nil
+end
+
+local function getScopePointsAndZoom()
+	local tv = getSharedModule("TypeVisuals", false)
+	local scope = tv and tv.Scope
+	local ptsAttr = (scope and typeof(scope.PointsAttribute) == "string") and scope.PointsAttribute or "ScopePoints"
+	local pts = LocalPlayer and LocalPlayer:GetAttribute(ptsAttr) or nil
+	local zoom = LocalPlayer and LocalPlayer:GetAttribute("ScopeZoom") or nil
+	if not isFiniteNumber(zoom) and isFiniteNumber(pts) and tv and typeof(tv.scopeZoom) == "function" then
+		local ok, computed = pcall(tv.scopeZoom, pts)
+		if ok and isFiniteNumber(computed) then
+			zoom = computed
+		end
+	end
+	return isFiniteNumber(pts) and pts or nil, isFiniteNumber(zoom) and zoom or nil
+end
+
+local function getActiveWeatherText()
+	local weather = getSharedModule("Weather", false)
+	if weather and typeof(weather.current) == "function" then
+		local ok, cur = pcall(weather.current)
+		if ok and typeof(cur) == "table" and typeof(cur.Name) == "string" then
+			if typeof(cur.Mutation) == "string" and cur.Mutation ~= "" then
+				return cur.Name .. " (" .. cur.Mutation .. ")"
+			end
+			return cur.Name
+		end
+	end
+	local ov = ReplicatedStorage and ReplicatedStorage:GetAttribute("WeatherOverride") or nil
+	if typeof(ov) == "string" and ov ~= "" then
+		return ov
+	end
+	return "None"
 end
 
 local function getNearestLineSpot(pos, allowWait)
@@ -547,8 +689,13 @@ local function getBatch1Snapshot(char)
 	local passAutoCatch = LocalPlayer and LocalPlayer:GetAttribute("PassAutoCatch") == true or false
 	local autoCatchOff = LocalPlayer and LocalPlayer:GetAttribute("AutoCatchOff") == true or false
 	local cutscene = isCutsceneActive()
+	local worldEvent = isWorldEventActive()
+	local tutStep, tutDone = getTutorialProgress()
+	local _, zoom = getScopePointsAndZoom()
 	local mode = "Free"
-	if cutscene then
+	if worldEvent then
+		mode = "Event"
+	elseif cutscene then
 		mode = "Shot"
 	elseif typingHunt then
 		mode = "Type"
@@ -564,8 +711,12 @@ local function getBatch1Snapshot(char)
 		typeId = tool and tool:GetAttribute("TypeId") or nil,
 		herdFolderFound = herdFound,
 		herdCount = #models,
+		veiled = herdFound and #models == 0 and typingHunt,
 		mode = mode,
 		autoCatchState = autoCatchState,
+		tutStep = tutStep,
+		tutDone = tutDone,
+		scopeZoom = zoom,
 	}
 end
 
@@ -672,12 +823,21 @@ local function formatMainStatus()
 		rigText = tostring(hp) .. "/" .. tostring(maxHp) .. seatState
 	end
 	local snap = getBatch1Snapshot(char)
-	local herdText = snap.herdFolderFound and tostring(snap.herdCount) or "N/A"
+	local herdText = "N/A"
+	if snap.veiled then
+		herdText = "Veil"
+	elseif snap.herdFolderFound then
+		herdText = tostring(snap.herdCount)
+	end
+	local zoomText = isFiniteNumber(snap.scopeZoom) and string.format("%.1f", snap.scopeZoom) or "N/A"
+	local tutText = tostring(snap.tutStep) .. "/" .. tostring(snap.tutDone)
 	local batch1Text = table.concat({
 		"Tool:" .. (snap.hasTool and ("#" .. tostring(snap.typeId)) or "None"),
 		"Herd:" .. herdText,
 		"Mode:" .. snap.mode,
 		"Auto:" .. snap.autoCatchState,
+		"Zoom:" .. zoomText,
+		"Tut:" .. tutText,
 	}, " | ")
 	return table.concat({
 		"State: " .. state.status,
@@ -704,13 +864,20 @@ local function formatDiagStatus()
 	end
 	local eventAttr = ReplicatedStorage and ReplicatedStorage:GetAttribute("EventId") or nil
 	local zoomCapAttr = ReplicatedStorage and ReplicatedStorage:GetAttribute("ZoomCap") or nil
+	local pts = getScopePointsAndZoom()
+	local penMax = getMaxEquippedEstimate()
+	local huntText = tostring(state.huntStats.shots) .. "/" .. tostring(state.huntStats.kills) .. "/" .. tostring(state.huntStats.refused)
+	local gapsText = string.format("%.2fs", getHerdShotGap()) .. " | AutoGap: " .. tostring(getAutoCatchGap()) .. "s"
 	return table.concat({
 		"Session: " .. tostring(state.sessionToken),
 		"Connections: " .. tostring(#state.connections),
 		"Bound Workers: " .. tostring(boundWorkers) .. "/" .. tostring(#FEATURE_SPECS),
+		"Hunt (S/K/R): " .. huntText,
+		"ShotGap: " .. gapsText,
 		"ScopeReach: " .. (state.scopeReachCache ~= nil and "Loaded" or "Idle"),
-		"EventId: " .. (eventAttr ~= nil and tostring(eventAttr) or "None"),
-		"ZoomCap: " .. (zoomCapAttr ~= nil and tostring(zoomCapAttr) or "None"),
+		"ScopePts: " .. (pts ~= nil and tostring(pts) or "N/A") .. " | ZoomCap: " .. (zoomCapAttr ~= nil and tostring(zoomCapAttr) or "None"),
+		"PenMax: " .. (penMax ~= nil and tostring(penMax) or "N/A") .. " | Weather: " .. getActiveWeatherText(),
+		"WorldEvent: " .. (isWorldEventActive() and "ON" or "OFF") .. " | EventId: " .. (eventAttr ~= nil and tostring(eventAttr) or "None"),
 		"Owner Watchdog: " .. ownerRemain,
 		"Errors: " .. tostring(state.errorCount),
 	}, "\n")
@@ -858,6 +1025,13 @@ local function unloadScript()
 			end
 		end
 	end
+	state.sharedCache = {}
+	state.sharedNextTry = {}
+	state.scopeReachCache = nil
+	state.scopeReachNextTry = 0
+	state.herdBackoff = {}
+	state.huntNextShotAt = 0
+	state.huntNeedLineWalk = false
 	local rf = state.ui.rayfield
 	state.ui.rayfield = nil
 	state.ui.statusParagraph = nil
@@ -877,10 +1051,250 @@ if envTable then
 	envTable[INSTANCE_KEY] = unloadScript
 end
 
+local function matchesTargetFilter(model)
+	if config.targetMode ~= "Name Filter" then
+		return true
+	end
+	local filter = typeof(config.targetFilter) == "string" and config.targetFilter:match("^%s*(.-)%s*$") or ""
+	if filter == "" then
+		return true
+	end
+	local needle = string.lower(filter)
+	local attrName = model:GetAttribute("Animal")
+	if typeof(attrName) == "string" and string.find(string.lower(attrName), needle, 1, true) then
+		return true
+	end
+	return string.find(string.lower(model.Name), needle, 1, true) ~= nil
+end
+
+local function pruneHerdBackoff(now)
+	for herdId, untilTime in pairs(state.herdBackoff) do
+		if now >= untilTime then
+			state.herdBackoff[herdId] = nil
+		end
+	end
+end
+
+local function pickHuntTarget(hrpPos)
+	local models, found = getHerdModels()
+	if not found then
+		return nil, nil, nil, "NoHerdView"
+	end
+	if #models == 0 then
+		if LocalPlayer and LocalPlayer:GetAttribute("TypingHunt") == true then
+			return nil, nil, nil, "Veiled"
+		end
+		return nil, nil, nil, "Empty"
+	end
+	local now = os.clock()
+	pruneHerdBackoff(now)
+	local reach = getScopeReach(false)
+	local canShootFn = (reach and typeof(reach.canShoot) == "function") and reach.canShoot or nil
+	local bestModel = nil
+	local bestHitbox = nil
+	local bestHerdId = nil
+	local bestDist = math.huge
+	for _, model in ipairs(models) do
+		local herdId = model:GetAttribute("HerdId")
+		if herdId == nil or (state.herdBackoff[herdId] and now < state.herdBackoff[herdId]) then
+			continue
+		end
+		if not matchesTargetFilter(model) then
+			continue
+		end
+		local hitbox = model:FindFirstChild("Hitbox")
+		if not hitbox or not hitbox:IsA("BasePart") or not hitbox.Parent then
+			continue
+		end
+		local pos = hitbox.Position
+		if not (isFiniteNumber(pos.X) and isFiniteNumber(pos.Y) and isFiniteNumber(pos.Z)) then
+			continue
+		end
+		if canShootFn and LocalPlayer then
+			local okShoot, allowed = pcall(canShootFn, LocalPlayer, pos.Z)
+			if okShoot and allowed == false then
+				continue
+			end
+		end
+		local dist = Vector3.new(pos.X - hrpPos.X, 0, pos.Z - hrpPos.Z).Magnitude
+		if dist < bestDist then
+			bestDist = dist
+			bestModel = model
+			bestHitbox = hitbox
+			bestHerdId = herdId
+		end
+	end
+	if not bestModel then
+		return nil, nil, nil, "NoTarget"
+	end
+	return bestModel, bestHitbox, bestHerdId, nil
+end
+
+local function huntWorker(token)
+	local herdShoot = getRemote("HerdShoot", true)
+	if not herdShoot then
+		setStatus("Auto Hunt: Missing HerdShoot")
+		setLastAction("Remotes.HerdShoot not found")
+		recordError("AutoHunt", "Missing Remotes.HerdShoot")
+		return
+	end
+	local shotFx = getRemote("ShotFx", false)
+	getScopeReach(true)
+	while isTokenValid("autoHunt", token) do
+		if isWorldEventActive() then
+			releaseOwner("autoHunt")
+			setStatus("Auto Hunt: Paused (World Event)")
+			if not sleepToken("autoHunt", token, 0.5) then
+				return
+			end
+			continue
+		end
+		if LocalPlayer and LocalPlayer:GetAttribute("AfkTraining") == true then
+			releaseOwner("autoHunt")
+			setStatus("Auto Hunt: In AFK Training")
+			if not sleepToken("autoHunt", token, 0.75) then
+				return
+			end
+			continue
+		end
+		local now = os.clock()
+		if now < state.huntNextShotAt then
+			local waitDur = math.min(state.huntNextShotAt - now, 1.0)
+			if not sleepToken("autoHunt", token, waitDur) then
+				return
+			end
+			continue
+		end
+		local char, hum, hrp = getRig()
+		if not char or not hum or not hrp then
+			releaseOwner("autoHunt")
+			setStatus("Auto Hunt: Waiting rig")
+			if not sleepToken("autoHunt", token, 0.35) then
+				return
+			end
+			continue
+		end
+		local tool = getTyperTool(char)
+		if not tool then
+			releaseOwner("autoHunt")
+			setStatus("Auto Hunt: No keyboard tool")
+			if not sleepToken("autoHunt", token, 0.75) then
+				return
+			end
+			continue
+		end
+		if not acquireOwner("autoHunt", 30, 12) then
+			setStatus("Auto Hunt: Waiting owner")
+			if not sleepToken("autoHunt", token, 0.25) then
+				return
+			end
+			continue
+		end
+		if tool.Parent ~= char then
+			local okEquip, equipErr = pcall(function()
+				hum:EquipTool(tool)
+			end)
+			if not okEquip then
+				recordError("AutoHuntEquip", equipErr)
+			end
+			if not sleepToken("autoHunt", token, 0.15) then
+				releaseOwner("autoHunt")
+				return
+			end
+			char, hum, hrp = getRig()
+			if not char or not hum or not hrp then
+				releaseOwner("autoHunt")
+				continue
+			end
+		end
+		local leash = getScopeLeash()
+		local lineSpot = getNearestLineSpot(hrp.Position, false)
+		if lineSpot then
+			local lineDist = Vector3.new(lineSpot.X - hrp.Position.X, 0, lineSpot.Z - hrp.Position.Z).Magnitude
+			if state.huntNeedLineWalk or lineDist > math.max(leash - 0.5, 2) then
+				setStatus("Auto Hunt: Walking to line")
+				local arrived, moveErr = walkToPosition("autoHunt", token, lineSpot, math.min(math.max(leash - 2, 2), 4), "autoHunt")
+				if not isTokenValid("autoHunt", token) then
+					releaseOwner("autoHunt")
+					return
+				end
+				if arrived then
+					state.huntNeedLineWalk = false
+				else
+					setLastAction("Line walk: " .. tostring(moveErr))
+					releaseOwner("autoHunt")
+					if not sleepToken("autoHunt", token, 0.4) then
+						return
+					end
+					continue
+				end
+				char, hum, hrp = getRig()
+				if not char or not hum or not hrp then
+					releaseOwner("autoHunt")
+					continue
+				end
+			end
+		end
+		if isWorldEventActive() then
+			releaseOwner("autoHunt")
+			continue
+		end
+		local targetModel, targetHitbox, herdId, pickErr = pickHuntTarget(hrp.Position)
+		if not targetModel or not targetHitbox or herdId == nil then
+			releaseOwner("autoHunt")
+			if pickErr == "Veiled" then
+				setStatus("Auto Hunt: Herd veiled (TypingHunt)")
+			elseif pickErr == "NoHerdView" then
+				setStatus("Auto Hunt: No HerdView")
+			else
+				setStatus("Auto Hunt: Scanning")
+			end
+			if not sleepToken("autoHunt", token, 0.25) then
+				return
+			end
+			continue
+		end
+		if not (targetModel.Parent and targetHitbox.Parent) then
+			releaseOwner("autoHunt")
+			continue
+		end
+		local hitPos = targetHitbox.Position
+		if shotFx then
+			local okFx, fxErr = pcall(function()
+				shotFx:FireServer(hitPos)
+			end)
+			if not okFx then
+				recordError("ShotFx", fxErr)
+			end
+		end
+		local okFire, fireErr = pcall(function()
+			herdShoot:FireServer(herdId, false)
+		end)
+		local minGap = getHerdShotGap()
+		local shotDelay = math.max(clampNumber(config.huntDelay, 0.1, 3.0, CONFIG_DEFAULTS.huntDelay), minGap)
+		if okFire then
+			state.huntStats.shots = state.huntStats.shots + 1
+			state.herdBackoff[herdId] = os.clock() + math.max(minGap, 0.6)
+			state.huntNextShotAt = os.clock() + shotDelay
+			setStatus("Auto Hunt: Shooting #" .. tostring(herdId))
+			setLastAction("HerdShoot #" .. tostring(herdId))
+		else
+			recordError("HerdShoot", fireErr)
+			state.huntNextShotAt = os.clock() + 0.5
+		end
+		releaseOwner("autoHunt")
+		if not sleepToken("autoHunt", token, shotDelay) then
+			return
+		end
+	end
+end
+
+state.workers.autoHunt = huntWorker
+
 local Window = Rayfield:CreateWindow({
 	Name = "TypeHunt Automation",
 	LoadingTitle = "TypeHunt Automation",
-	LoadingSubtitle = "UI Shell",
+	LoadingSubtitle = "Batch 1 Patched",
 	ConfigurationSaving = {
 		Enabled = true,
 		FolderName = "TypeHuntAutomation",
@@ -1395,6 +1809,76 @@ if LocalPlayer then
 	end))
 end
 
+local listenerSession = state.sessionToken
+if ReplicatedStorage then
+	trackConnection(ReplicatedStorage:GetAttributeChangedSignal("WorldEventActive"):Connect(function()
+		if state.destroyed or listenerSession ~= state.sessionToken then
+			return
+		end
+		if ReplicatedStorage:GetAttribute("WorldEventActive") == true then
+			setLastAction("World Event active")
+		else
+			setLastAction("World Event ended")
+		end
+	end))
+end
+task.spawn(function()
+	local herdKill = getRemote("HerdKill", true)
+	if state.destroyed or listenerSession ~= state.sessionToken then
+		return
+	end
+	if herdKill then
+		trackConnection(herdKill.OnClientEvent:Connect(function(herdId, userId, animalName, sizeScale, mutation, mystery, sellOrPetId, faces, typed, seen, odds)
+			if state.destroyed or listenerSession ~= state.sessionToken then
+				return
+			end
+			if herdId ~= nil then
+				state.herdBackoff[herdId] = os.clock() + 8
+			end
+			if LocalPlayer and userId == LocalPlayer.UserId then
+				state.huntStats.kills = state.huntStats.kills + 1
+				local label = tostring(animalName or "?")
+				if typeof(mutation) == "string" and mutation ~= "" then
+					label = mutation .. " " .. label
+				end
+				if isFiniteNumber(odds) and odds > 0 then
+					label = label .. " (1/" .. tostring(math.round(odds)) .. ")"
+				end
+				setLastAction("Caught: " .. label)
+			end
+		end))
+	end
+	local herdRefused = getRemote("HerdRefused", true)
+	if state.destroyed or listenerSession ~= state.sessionToken then
+		return
+	end
+	if herdRefused then
+		trackConnection(herdRefused.OnClientEvent:Connect(function(herdId, reason)
+			if state.destroyed or listenerSession ~= state.sessionToken then
+				return
+			end
+			state.huntStats.refused = state.huntStats.refused + 1
+			local r = tostring(reason or "Unknown")
+			if r == "Wait" then
+				state.huntNextShotAt = math.max(state.huntNextShotAt, os.clock() + getHerdShotGap())
+			elseif r == "Line" or r == "Far" then
+				state.huntNeedLineWalk = true
+				state.huntNextShotAt = math.max(state.huntNextShotAt, os.clock() + 0.5)
+			elseif r == "Event" or r == "Tutorial" or r == "Loading" then
+				state.huntNextShotAt = math.max(state.huntNextShotAt, os.clock() + 1.5)
+			elseif herdId ~= nil and (r == "Gone" or r == "Yours" or r == "Reserved") then
+				local lockSec = 4
+				local herd = getSharedModule("Herd", false)
+				if herd and isFiniteNumber(herd.KillLock) then
+					lockSec = herd.KillLock
+				end
+				state.herdBackoff[herdId] = os.clock() + lockSec
+			end
+			setLastAction("Refused #" .. tostring(herdId) .. ": " .. r)
+		end))
+	end
+end)
+
 local okLoad, loadErr = pcall(function()
 	Rayfield:LoadConfiguration()
 end)
@@ -1414,4 +1898,4 @@ state.threads.statusLoop = task.spawn(function()
 	end
 end)
 
-safeNotify("Loaded", "UI shell ready (features unbound)", 3)
+safeNotify("Loaded", "Batch 1 ready (AutoHunt bound)", 3)
