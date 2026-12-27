@@ -62,6 +62,8 @@ local Runtime = {
 	PetGen = 0,
 	HuntTask = nil,
 	PetTask = nil,
+	Walking = false,
+	SharedCache = {},
 	Connections = {},
 	AntiAfkConn = nil,
 	ResetArmedUntil = 0,
@@ -182,6 +184,216 @@ local function setAntiAfk(enabled)
 	end)
 end
 
+local function loadSharedModule(modName)
+	local cached = Runtime.SharedCache[modName]
+	if type(cached) == "table" then
+		return cached
+	end
+	local shared = ReplicatedStorage:FindFirstChild("Shared")
+	if shared == nil then
+		return nil
+	end
+	local mod = shared:FindFirstChild(modName)
+	if mod == nil or not mod:IsA("ModuleScript") then
+		return nil
+	end
+	local ok, result = pcall(require, mod)
+	if not ok or type(result) ~= "table" then
+		warn("HuntHub require failed for Shared." .. modName .. ": " .. tostring(result))
+		return nil
+	end
+	Runtime.SharedCache[modName] = result
+	return result
+end
+
+local function getWorldEventAttrName()
+	local we = loadSharedModule("WorldEvent")
+	if we ~= nil and type(we.Attribute) == "string" then
+		return we.Attribute
+	end
+	return "WorldEventActive"
+end
+
+local function isWorldEventActive()
+	local we = loadSharedModule("WorldEvent")
+	if we ~= nil and type(we.active) == "function" then
+		local ok, active = pcall(we.active)
+		if ok and type(active) == "boolean" then
+			return active
+		end
+	end
+	return ReplicatedStorage:GetAttribute(getWorldEventAttrName()) == true
+end
+
+local function getCharacterParts()
+	local character = LocalPlayer.Character
+	if character == nil or character.Parent == nil then
+		return nil, nil, nil
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	if humanoid == nil or hrp == nil or not hrp:IsA("BasePart") then
+		return nil, nil, nil
+	end
+	if humanoid.Health <= 0 then
+		return nil, nil, nil
+	end
+	return character, humanoid, hrp
+end
+
+local function xzDistance(a, b)
+	local dx = a.X - b.X
+	local dz = a.Z - b.Z
+	return math.sqrt(dx * dx + dz * dz)
+end
+
+local function stopWalkNow()
+	if not Runtime.Walking then
+		return
+	end
+	Runtime.Walking = false
+	local _, humanoid, hrp = getCharacterParts()
+	if humanoid ~= nil and hrp ~= nil then
+		local ok, err = pcall(function()
+			humanoid:MoveTo(hrp.Position)
+		end)
+		if not ok then
+			warn("HuntHub MoveTo stop failed: " .. tostring(err))
+		end
+	end
+end
+
+local function getNearestScopeLine(fromPos)
+	local scopeReach = loadSharedModule("ScopeReach")
+	if scopeReach == nil or type(scopeReach.lines) ~= "function" or type(scopeReach.lineOf) ~= "function" then
+		return nil, math.huge, "ScopeReach unavailable"
+	end
+	local okLines, lines = pcall(scopeReach.lines)
+	if not okLines or type(lines) ~= "table" or #lines == 0 then
+		return nil, math.huge, "No ScopeZone part"
+	end
+	local bestPos = nil
+	local bestDist = math.huge
+	for _, part in ipairs(lines) do
+		if typeof(part) == "Instance" and part:IsA("BasePart") then
+			local lineOk, linePos = pcall(scopeReach.lineOf, part)
+			if lineOk and typeof(linePos) == "Vector3" then
+				local dist = xzDistance(fromPos, linePos)
+				if dist < bestDist then
+					bestDist = dist
+					bestPos = linePos
+				end
+			end
+		end
+	end
+	if bestPos == nil then
+		return nil, math.huge, "No valid ScopeZone line"
+	end
+	return bestPos, bestDist, nil
+end
+
+local function walkToNearestScopeLine(myGen)
+	local _, initHum, initHrp = getCharacterParts()
+	if initHum == nil or initHrp == nil then
+		return false, "Character not ready"
+	end
+	if initHum.Sit then
+		return false, "Seated; stand up first"
+	end
+	local targetPos, initDist, lineErr = getNearestScopeLine(initHrp.Position)
+	if targetPos == nil then
+		return false, lineErr
+	end
+	local arriveRadius = clampNumber(State.ArriveRadius, 2, 12, Defaults.ArriveRadius)
+	if initDist <= arriveRadius then
+		return true, "At ScopeZone"
+	end
+	local timeout = clampNumber(State.WalkTimeout, 5, 45, Defaults.WalkTimeout)
+	local startedAt = os.clock()
+	local lastCheckAt = startedAt
+	local lastCheckPos = initHrp.Position
+	local lastMoveIssueAt = startedAt
+	local stuckCount = 0
+	local maxStuckRetries = 3
+	Runtime.Walking = true
+	local moveOk, moveErr = pcall(function()
+		initHum:MoveTo(targetPos)
+	end)
+	if not moveOk then
+		Runtime.Walking = false
+		warn("HuntHub MoveTo start failed: " .. tostring(moveErr))
+		return false, "MoveTo failed"
+	end
+	while not Runtime.Unloaded and myGen == Runtime.HuntGen and State.AutoHunt and State.LegitWalk do
+		if LocalPlayer:GetAttribute("AfkTraining") == true then
+			stopWalkNow()
+			return false, "Blocked (AfkTraining active)"
+		end
+		if State.PauseWorldEvent and isWorldEventActive() then
+			stopWalkNow()
+			return false, "Paused (WorldEvent active)"
+		end
+		task.wait(0.25)
+		if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not State.LegitWalk then
+			stopWalkNow()
+			return false, "Walk cancelled"
+		end
+		local _, hum, hrp = getCharacterParts()
+		if hum == nil or hrp == nil then
+			Runtime.Walking = false
+			return false, "Character lost"
+		end
+		if hum.Sit then
+			stopWalkNow()
+			return false, "Seated; walk stopped"
+		end
+		local dist = xzDistance(hrp.Position, targetPos)
+		if dist <= arriveRadius then
+			stopWalkNow()
+			return true, "At ScopeZone"
+		end
+		local now = os.clock()
+		if now - startedAt >= timeout then
+			stopWalkNow()
+			return false, "Walk timeout"
+		end
+		setStatus(string.format("Walking to ScopeZone (%.1f studs)", dist))
+		if now - lastCheckAt >= 1.0 then
+			local moved = xzDistance(hrp.Position, lastCheckPos)
+			lastCheckAt = now
+			lastCheckPos = hrp.Position
+			if moved < 0.75 then
+				stuckCount = stuckCount + 1
+				if stuckCount > maxStuckRetries then
+					stopWalkNow()
+					return false, "Walk stuck"
+				end
+				local retryOk, retryErr = pcall(function()
+					hum.Jump = true
+					hum:MoveTo(targetPos)
+				end)
+				if not retryOk then
+					warn("HuntHub stuck recovery failed: " .. tostring(retryErr))
+				end
+				lastMoveIssueAt = now
+			else
+				stuckCount = 0
+				if now - lastMoveIssueAt >= 6.0 then
+					local reissueOk, reissueErr = pcall(function()
+						hum:MoveTo(targetPos)
+					end)
+					if not reissueOk then
+						warn("HuntHub MoveTo reissue failed: " .. tostring(reissueErr))
+					end
+					lastMoveIssueAt = now
+				end
+			end
+		end
+	end
+	stopWalkNow()
+	return false, "Walk stopped"
+end
+
 local function probeBatchTwo()
 	local shared = ReplicatedStorage:WaitForChild("Shared", 2)
 	local remotes = ReplicatedStorage:WaitForChild("Remotes", 2)
@@ -198,51 +410,81 @@ local function probeBatchTwo()
 	end
 	if remotes == nil then
 		table.insert(missing, "Remotes")
-	elseif remotes:FindFirstChild("HerdShoot") == nil then
-		table.insert(missing, "Remotes.HerdShoot")
+	else
+		local requiredRemotes = { "HerdShoot", "ScopeUse" }
+		for _, remoteName in ipairs(requiredRemotes) do
+			if remotes:FindFirstChild(remoteName) == nil then
+				table.insert(missing, "Remotes." .. remoteName)
+			end
+		end
 	end
 	return missing
 end
 
+local function getPetCapText()
+	local eggs = loadSharedModule("Eggs")
+	if eggs ~= nil and type(eggs.maxEquipped) == "function" then
+		local ok, cap = pcall(eggs.maxEquipped, LocalPlayer)
+		if ok and isFiniteNumber(cap) then
+			return string.format("Pen cap %d", math.floor(cap))
+		end
+	end
+	return "Pen cap ?"
+end
+
 local function refreshLimitSummary()
-	local shared = ReplicatedStorage:FindFirstChild("Shared")
-	if shared == nil then
-		setLimitText("Shared folder not found")
-		return
-	end
 	local parts = {}
-	local herdMod = shared:FindFirstChild("Herd")
-	if herdMod and herdMod:IsA("ModuleScript") then
-		local ok, herdData = pcall(require, herdMod)
-		if ok and type(herdData) == "table" and isFiniteNumber(herdData.ShotCooldown) then
-			table.insert(parts, string.format("Shot=%.2fs", herdData.ShotCooldown))
-		else
-			table.insert(parts, "Shot=unreadable")
-		end
+	local herd = loadSharedModule("Herd")
+	if herd ~= nil and isFiniteNumber(herd.ShotCooldown) then
+		table.insert(parts, string.format("Shot=%.2fs", herd.ShotCooldown))
 	else
-		table.insert(parts, "Shot=missing")
+		table.insert(parts, "Shot=?")
 	end
-	local perksMod = shared:FindFirstChild("Perks")
-	if perksMod and perksMod:IsA("ModuleScript") then
-		local ok, perksData = pcall(require, perksMod)
-		if ok and type(perksData) == "table" and isFiniteNumber(perksData.AutoGap) then
-			table.insert(parts, string.format("AutoGap=%.2fs", perksData.AutoGap))
-		else
-			table.insert(parts, "AutoGap=unreadable")
-		end
+	if herd ~= nil and isFiniteNumber(herd.ShotReach) then
+		table.insert(parts, string.format("Reach=%d", math.floor(herd.ShotReach)))
+	end
+	if herd ~= nil and isFiniteNumber(herd.KillLock) then
+		table.insert(parts, string.format("Lock=%ds", math.floor(herd.KillLock)))
+	end
+	local perks = loadSharedModule("Perks")
+	if perks ~= nil and isFiniteNumber(perks.AutoGap) then
+		table.insert(parts, string.format("AutoGap=%.0fs", perks.AutoGap))
 	else
-		table.insert(parts, "AutoGap=missing")
+		table.insert(parts, "AutoGap=?")
 	end
-	setLimitText(table.concat(parts, " | ") .. " | UI Shell")
+	local scopeReach = loadSharedModule("ScopeReach")
+	if scopeReach ~= nil and type(scopeReach.zoomOf) == "function" then
+		local zOk, zoomVal = pcall(scopeReach.zoomOf, LocalPlayer)
+		if zOk and isFiniteNumber(zoomVal) then
+			table.insert(parts, string.format("Zoom=%.2f", zoomVal))
+			if type(scopeReach.edge) == "function" then
+				local eOk, edgeVal = pcall(scopeReach.edge, zoomVal)
+				if eOk and isFiniteNumber(edgeVal) then
+					table.insert(parts, string.format("Edge=%.0f", edgeVal))
+				end
+			end
+		end
+	end
+	table.insert(parts, getPetCapText())
+	table.insert(parts, isWorldEventActive() and "WE=ON" or "WE=OFF")
+	setLimitText(table.concat(parts, " | "))
+end
+
+local function waitInterruptible(myGen, seconds)
+	local deadline = os.clock() + seconds
+	while not Runtime.Unloaded and myGen == Runtime.HuntGen and State.AutoHunt and os.clock() < deadline do
+		task.wait(0.25)
+	end
 end
 
 local function startAutoHuntLoop()
 	Runtime.HuntGen = Runtime.HuntGen + 1
 	local myGen = Runtime.HuntGen
+	stopWalkNow()
 	cancelThread(Runtime.HuntTask)
 	Runtime.HuntTask = nil
 	if not State.AutoHunt or Runtime.Unloaded then
-		setStatus("Idle (UI Shell)")
+		setStatus("Idle")
 		return
 	end
 	Runtime.HuntTask = task.spawn(function()
@@ -250,16 +492,42 @@ local function startAutoHuntLoop()
 		if Runtime.Unloaded or myGen ~= Runtime.HuntGen then
 			return
 		end
-		if LocalPlayer:GetAttribute("AfkTraining") then
-			setStatus("Blocked (AfkTraining active)")
-		elseif #missing > 0 then
-			setStatus("Waiting for " .. missing[1])
-		else
-			setStatus("Modules present; wiring pending Batch 2")
-		end
+		refreshLimitSummary()
 		while not Runtime.Unloaded and myGen == Runtime.HuntGen and State.AutoHunt do
-			task.wait(1)
+			if LocalPlayer:GetAttribute("AfkTraining") == true then
+				stopWalkNow()
+				setStatus("Blocked (AfkTraining active)")
+				waitInterruptible(myGen, 1)
+			elseif State.PauseWorldEvent and isWorldEventActive() then
+				stopWalkNow()
+				setStatus("Paused (WorldEvent active)")
+				waitInterruptible(myGen, 1)
+			elseif State.LegitWalk then
+				local arrived, walkMsg = walkToNearestScopeLine(myGen)
+				if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt then
+					break
+				end
+				if arrived then
+					if #missing > 0 then
+						setStatus("At ScopeZone | Missing " .. missing[1])
+					else
+						setStatus("At ScopeZone | Pending HerdView/Shoot dump")
+					end
+					waitInterruptible(myGen, 1)
+				else
+					setStatus(walkMsg)
+					waitInterruptible(myGen, 5)
+				end
+			else
+				if #missing > 0 then
+					setStatus("Missing " .. missing[1])
+				else
+					setStatus("Pending HerdView/Shoot dump")
+				end
+				waitInterruptible(myGen, 1)
+			end
 		end
+		stopWalkNow()
 		if myGen == Runtime.HuntGen then
 			Runtime.HuntTask = nil
 		end
@@ -267,7 +535,7 @@ local function startAutoHuntLoop()
 end
 
 local function runEquipBestProbe()
-	setPetStatus("Remote pending Batch 2 (Inventory/Pets dump)")
+	setPetStatus(getPetCapText() .. " | Equip remote pending dump")
 end
 
 local function startEquipBestLoop()
@@ -276,13 +544,13 @@ local function startEquipBestLoop()
 	cancelThread(Runtime.PetTask)
 	Runtime.PetTask = nil
 	if not State.AutoEquipBest or Runtime.Unloaded then
-		setPetStatus("Off | Waiting for Pets remote dump")
+		setPetStatus("Off | " .. getPetCapText() .. " | Equip remote pending")
 		return
 	end
 	Runtime.PetTask = task.spawn(function()
 		local remaining = clampNumber(State.EquipBestInterval, 10, 300, Defaults.EquipBestInterval)
 		while not Runtime.Unloaded and myGen == Runtime.PetGen and State.AutoEquipBest do
-			setPetStatus(string.format("Next in %ds (remote pending)", math.ceil(remaining)))
+			setPetStatus(string.format("%s | Next in %ds (remote pending)", getPetCapText(), math.ceil(remaining)))
 			task.wait(1)
 			if Runtime.Unloaded or myGen ~= Runtime.PetGen or not State.AutoEquipBest then
 				break
@@ -341,10 +609,12 @@ local function cleanup()
 	Runtime.Unloaded = true
 	Runtime.HuntGen = Runtime.HuntGen + 1
 	Runtime.PetGen = Runtime.PetGen + 1
+	stopWalkNow()
 	cancelThread(Runtime.HuntTask)
 	cancelThread(Runtime.PetTask)
 	Runtime.HuntTask = nil
 	Runtime.PetTask = nil
+	table.clear(Runtime.SharedCache)
 	stopAntiAfk()
 	for _, conn in ipairs(Runtime.Connections) do
 		local ok, err = pcall(function()
@@ -590,7 +860,14 @@ SettingsTab:CreateButton({
 })
 
 SettingsTab:CreateSection("Build Info")
-SettingsTab:CreateLabel("Batch 1 UI Shell | No guessed remotes")
+SettingsTab:CreateLabel("Batch 2 Partial | Pending remaining dumps")
+
+local weConn = ReplicatedStorage:GetAttributeChangedSignal(getWorldEventAttrName()):Connect(function()
+	if not Runtime.Unloaded then
+		refreshLimitSummary()
+	end
+end)
+table.insert(Runtime.Connections, weConn)
 
 task.spawn(refreshLimitSummary)
 
