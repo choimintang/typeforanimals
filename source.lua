@@ -779,7 +779,21 @@ local function startAutoHuntLoop()
 end
 
 local function runEquipBestProbe()
-	setPetStatus(getPetCapText() .. " | Equip remote pending dump")
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local eggAction = remotes and remotes:FindFirstChild("EggAction")
+	if eggAction == nil or not eggAction:IsA("RemoteEvent") then
+		setPetStatus(getPetCapText() .. " | EggAction missing")
+		return
+	end
+	local ok, err = pcall(function()
+		eggAction:FireServer("EquipBest")
+	end)
+	if ok then
+		setPetStatus(getPetCapText() .. " | Fired EquipBest")
+	else
+		warn("HuntHub EquipBest failed: " .. tostring(err))
+		setPetStatus("EquipBest error")
+	end
 end
 
 local function startEquipBestLoop()
@@ -788,13 +802,14 @@ local function startEquipBestLoop()
 	cancelThread(Runtime.PetTask)
 	Runtime.PetTask = nil
 	if not State.AutoEquipBest or Runtime.Unloaded then
-		setPetStatus("Off | " .. getPetCapText() .. " | Equip remote pending")
+		setPetStatus("Off | " .. getPetCapText())
 		return
 	end
 	Runtime.PetTask = task.spawn(function()
+		runEquipBestProbe()
 		local remaining = clampNumber(State.EquipBestInterval, 10, 300, Defaults.EquipBestInterval)
 		while not Runtime.Unloaded and myGen == Runtime.PetGen and State.AutoEquipBest do
-			setPetStatus(string.format("%s | Next in %ds (remote pending)", getPetCapText(), math.ceil(remaining)))
+			setPetStatus(string.format("%s | Next EquipBest in %ds", getPetCapText(), math.ceil(remaining)))
 			task.wait(1)
 			if Runtime.Unloaded or myGen ~= Runtime.PetGen or not State.AutoEquipBest then
 				break
@@ -1051,7 +1066,7 @@ Runtime.Elements.WalkTimeout = HuntTab:CreateSlider({
 })
 
 PetsTab:CreateSection("Auto Equip Best")
-Runtime.Elements.PetStatusLabel = PetsTab:CreateLabel("Pets: Off | Waiting for Pets remote dump")
+Runtime.Elements.PetStatusLabel = PetsTab:CreateLabel("Pets: Off")
 
 Runtime.Elements.AutoEquipBest = PetsTab:CreateToggle({
 	Name = "Auto Equip Best",
@@ -1118,7 +1133,7 @@ SettingsTab:CreateButton({
 })
 
 SettingsTab:CreateSection("Build Info")
-SettingsTab:CreateLabel("Batch 2 | Hunt + Eggs + Lucky wired")
+SettingsTab:CreateLabel("Batch 2 Complete | Hunt + Eggs + Lucky + EquipBest")
 
 local weConn = ReplicatedStorage:GetAttributeChangedSignal(getWorldEventAttrName()):Connect(function()
 	if not Runtime.Unloaded then
