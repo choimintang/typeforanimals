@@ -64,6 +64,12 @@ local Runtime = {
 	PetTask = nil,
 	Walking = false,
 	SharedCache = {},
+	Remotes = {},
+	PendingIds = {},
+	SkipIds = {},
+	CaughtCount = 0,
+	NextShotAt = 0,
+	ListenersBound = false,
 	Connections = {},
 	AntiAfkConn = nil,
 	ResetArmedUntil = 0,
@@ -436,7 +442,7 @@ local function refreshLimitSummary()
 	local parts = {}
 	local herd = loadSharedModule("Herd")
 	if herd ~= nil and isFiniteNumber(herd.ShotCooldown) then
-		table.insert(parts, string.format("Shot=%.2fs", herd.ShotCooldown))
+		table.insert(parts, string.format("Shot=%.2fs (+0.05=%.2fs)", herd.ShotCooldown, herd.ShotCooldown + 0.05))
 	else
 		table.insert(parts, "Shot=?")
 	end
@@ -470,6 +476,220 @@ local function refreshLimitSummary()
 	setLimitText(table.concat(parts, " | "))
 end
 
+local function ensureHuntRemotes()
+	local remotes = ReplicatedStorage:WaitForChild("Remotes", 2)
+	if remotes == nil then
+		return "Remotes"
+	end
+	local requiredRemotes = { "HerdShoot", "ShotFx", "HerdKill", "HerdRefused" }
+	for _, remoteName in ipairs(requiredRemotes) do
+		local remote = Runtime.Remotes[remoteName]
+		if remote == nil or remote.Parent == nil then
+			remote = remotes:FindFirstChild(remoteName)
+		end
+		if remote ~= nil and remote:IsA("RemoteEvent") then
+			Runtime.Remotes[remoteName] = remote
+		else
+			return "Remotes." .. remoteName
+		end
+	end
+	return nil
+end
+
+local function bindHuntListeners()
+	if Runtime.ListenersBound or Runtime.Unloaded then
+		return
+	end
+	local herdKill = Runtime.Remotes.HerdKill
+	local herdRefused = Runtime.Remotes.HerdRefused
+	if herdKill == nil or herdRefused == nil then
+		return
+	end
+	local killConn = herdKill.OnClientEvent:Connect(function(herdId, killerUserId, animalName)
+		if Runtime.Unloaded then
+			return
+		end
+		if herdId ~= nil then
+			Runtime.PendingIds[herdId] = nil
+			Runtime.SkipIds[herdId] = nil
+		end
+		if killerUserId == LocalPlayer.UserId and type(animalName) == "string" then
+			Runtime.CaughtCount = Runtime.CaughtCount + 1
+		end
+	end)
+	local refusedConn = herdRefused.OnClientEvent:Connect(function(herdId, reason)
+		if Runtime.Unloaded then
+			return
+		end
+		if herdId ~= nil then
+			Runtime.PendingIds[herdId] = nil
+		end
+		if type(reason) ~= "string" then
+			return
+		end
+		local now = os.clock()
+		if reason == "Gone" or reason == "Yours" or reason == "Reserved" or reason == "Tutorial" then
+			if herdId ~= nil then
+				Runtime.SkipIds[herdId] = now + 8
+			end
+		elseif reason == "Wait" then
+			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 0.5)
+		elseif reason == "Line" then
+			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 1.5)
+			if State.AutoHunt then
+				setStatus("Refused: Line")
+			end
+		elseif reason == "Far" then
+			if herdId ~= nil then
+				Runtime.SkipIds[herdId] = now + 2
+			end
+			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 0.4)
+		elseif reason == "Event" then
+			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 1.5)
+			if State.AutoHunt then
+				setStatus("Refused: Event active")
+			end
+		elseif reason == "Loading" then
+			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 1)
+			if State.AutoHunt then
+				setStatus("Refused: Still loading")
+			end
+		end
+	end)
+	table.insert(Runtime.Connections, killConn)
+	table.insert(Runtime.Connections, refusedConn)
+	Runtime.ListenersBound = true
+end
+
+local function pruneIdMap(map, now)
+	for id, expiresAt in pairs(map) do
+		if not isFiniteNumber(expiresAt) or now >= expiresAt then
+			map[id] = nil
+		end
+	end
+end
+
+local function findBestTarget()
+	local herdView = workspace:FindFirstChild("HerdView")
+	if herdView == nil then
+		return nil, nil, nil, "HerdView missing"
+	end
+	local eggs = loadSharedModule("Eggs")
+	local scopeReach = loadSharedModule("ScopeReach")
+	if eggs == nil or type(eggs.isAnimal) ~= "function" then
+		return nil, nil, nil, "Shared.Eggs.isAnimal missing"
+	end
+	if scopeReach == nil or type(scopeReach.canShoot) ~= "function" then
+		return nil, nil, nil, "Shared.ScopeReach.canShoot missing"
+	end
+	local _, _, hrp = getCharacterParts()
+	local origin = hrp ~= nil and hrp.Position or nil
+	local bestModel = nil
+	local bestId = nil
+	local bestPos = nil
+	local bestScore = math.huge
+	for _, child in ipairs(herdView:GetChildren()) do
+		if not child:IsA("Model") then
+			continue
+		end
+		local herdId = child:GetAttribute("HerdId")
+		if herdId == nil or Runtime.PendingIds[herdId] ~= nil or Runtime.SkipIds[herdId] ~= nil then
+			continue
+		end
+		local animalOk, isAnimal = pcall(eggs.isAnimal, child.Name)
+		if not animalOk or isAnimal ~= true then
+			continue
+		end
+		local pivotOk, pivot = pcall(child.GetPivot, child)
+		if not pivotOk then
+			continue
+		end
+		local pos = pivot.Position
+		if not (isFiniteNumber(pos.X) and isFiniteNumber(pos.Y) and isFiniteNumber(pos.Z)) then
+			continue
+		end
+		local shootOk, canShoot = pcall(scopeReach.canShoot, LocalPlayer, pos.Z)
+		if not shootOk or canShoot ~= true then
+			continue
+		end
+		local score = origin ~= nil and xzDistance(origin, pos) or math.abs(pos.Z)
+		if score < bestScore then
+			local hitPos = pos
+			local hitbox = child:FindFirstChild("Hitbox")
+			if hitbox ~= nil and hitbox:IsA("BasePart") then
+				local hp = hitbox.Position
+				if isFiniteNumber(hp.X) and isFiniteNumber(hp.Y) and isFiniteNumber(hp.Z) then
+					hitPos = hp
+				end
+			end
+			bestModel = child
+			bestId = herdId
+			bestPos = hitPos
+			bestScore = score
+		end
+	end
+	if bestModel == nil then
+		return nil, nil, nil, "No target in reach"
+	end
+	return bestModel, bestId, bestPos, nil
+end
+
+local function fireAtTarget()
+	local now = os.clock()
+	pruneIdMap(Runtime.PendingIds, now)
+	pruneIdMap(Runtime.SkipIds, now)
+	if State.TargetFilter ~= "All Animals" then
+		setStatus("Paused: Filter needs Eggs.lua tier dump")
+		return 0.5
+	end
+	if now < Runtime.NextShotAt then
+		return math.clamp(Runtime.NextShotAt - now, 0.05, 0.25)
+	end
+	local herd = loadSharedModule("Herd")
+	if herd == nil or not isFiniteNumber(herd.ShotCooldown) then
+		setStatus("Missing Shared.Herd.ShotCooldown")
+		return 0.5
+	end
+	local targetModel, herdId, hitPos, reason = findBestTarget()
+	if targetModel == nil or herdId == nil or hitPos == nil then
+		setStatus(string.format("%s | Caught: %d", tostring(reason), Runtime.CaughtCount))
+		return 0.25
+	end
+	if targetModel.Parent == nil or targetModel:GetAttribute("HerdId") ~= herdId then
+		return 0.05
+	end
+	local autoMode = State.HuntMode == "TypeHunt (Instant)"
+	if not autoMode then
+		local fxOk, fxErr = pcall(function()
+			Runtime.Remotes.ShotFx:FireServer(hitPos)
+		end)
+		if not fxOk then
+			warn("HuntHub ShotFx failed: " .. tostring(fxErr))
+		end
+	end
+	local shootOk, shootErr = pcall(function()
+		if autoMode then
+			Runtime.Remotes.HerdShoot:FireServer(herdId, false, true)
+		else
+			Runtime.Remotes.HerdShoot:FireServer(herdId, false)
+		end
+	end)
+	if not shootOk then
+		warn("HuntHub HerdShoot failed: " .. tostring(shootErr))
+		setStatus("HerdShoot error: " .. tostring(shootErr))
+		return 0.5
+	end
+	local extra = clampNumber(State.ExtraShotDelay, 0, 2, Defaults.ExtraShotDelay)
+	Runtime.PendingIds[herdId] = now + 3
+	Runtime.NextShotAt = os.clock() + herd.ShotCooldown + 0.05 + extra
+	if State.LuckySwitch then
+		setStatus(string.format("Shot %s (Lucky pending) | Caught: %d", targetModel.Name, Runtime.CaughtCount))
+	else
+		setStatus(string.format("Shot %s | Caught: %d", targetModel.Name, Runtime.CaughtCount))
+	end
+	return 0.05
+end
+
 local function waitInterruptible(myGen, seconds)
 	local deadline = os.clock() + seconds
 	while not Runtime.Unloaded and myGen == Runtime.HuntGen and State.AutoHunt and os.clock() < deadline do
@@ -489,10 +709,14 @@ local function startAutoHuntLoop()
 	end
 	Runtime.HuntTask = task.spawn(function()
 		local missing = probeBatchTwo()
+		local missingRemote = ensureHuntRemotes()
 		if Runtime.Unloaded or myGen ~= Runtime.HuntGen then
 			return
 		end
 		refreshLimitSummary()
+		if missingRemote == nil then
+			bindHuntListeners()
+		end
 		while not Runtime.Unloaded and myGen == Runtime.HuntGen and State.AutoHunt do
 			if LocalPlayer:GetAttribute("AfkTraining") == true then
 				stopWalkNow()
@@ -502,6 +726,9 @@ local function startAutoHuntLoop()
 				stopWalkNow()
 				setStatus("Paused (WorldEvent active)")
 				waitInterruptible(myGen, 1)
+			elseif missingRemote ~= nil then
+				setStatus("Missing " .. missingRemote)
+				waitInterruptible(myGen, 1)
 			elseif State.LegitWalk then
 				local arrived, walkMsg = walkToNearestScopeLine(myGen)
 				if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt then
@@ -510,10 +737,10 @@ local function startAutoHuntLoop()
 				if arrived then
 					if #missing > 0 then
 						setStatus("At ScopeZone | Missing " .. missing[1])
+						waitInterruptible(myGen, 1)
 					else
-						setStatus("At ScopeZone | Pending HerdView/Shoot dump")
+						waitInterruptible(myGen, fireAtTarget())
 					end
-					waitInterruptible(myGen, 1)
 				else
 					setStatus(walkMsg)
 					waitInterruptible(myGen, 5)
@@ -521,10 +748,10 @@ local function startAutoHuntLoop()
 			else
 				if #missing > 0 then
 					setStatus("Missing " .. missing[1])
+					waitInterruptible(myGen, 1)
 				else
-					setStatus("Pending HerdView/Shoot dump")
+					waitInterruptible(myGen, fireAtTarget())
 				end
-				waitInterruptible(myGen, 1)
 			end
 		end
 		stopWalkNow()
@@ -614,6 +841,10 @@ local function cleanup()
 	cancelThread(Runtime.PetTask)
 	Runtime.HuntTask = nil
 	Runtime.PetTask = nil
+	Runtime.ListenersBound = false
+	table.clear(Runtime.PendingIds)
+	table.clear(Runtime.SkipIds)
+	table.clear(Runtime.Remotes)
 	table.clear(Runtime.SharedCache)
 	stopAntiAfk()
 	for _, conn in ipairs(Runtime.Connections) do
@@ -860,7 +1091,7 @@ SettingsTab:CreateButton({
 })
 
 SettingsTab:CreateSection("Build Info")
-SettingsTab:CreateLabel("Batch 2 Partial | Pending remaining dumps")
+SettingsTab:CreateLabel("Batch 2 Partial | Hunt_4 wired")
 
 local weConn = ReplicatedStorage:GetAttributeChangedSignal(getWorldEventAttrName()):Connect(function()
 	if not Runtime.Unloaded then
