@@ -953,16 +953,27 @@ local function getTypeHuntRefs()
 	if playerGui == nil then
 		return nil, nil, nil
 	end
-	local gui = playerGui:FindFirstChild("TypeHunt")
-	if gui == nil or not gui:IsA("ScreenGui") or not gui.Enabled then
-		return nil, nil, nil
+	local direct = playerGui:FindFirstChild("TypeHunt")
+	if direct ~= nil and direct:IsA("ScreenGui") and direct.Enabled then
+		local lens = direct:FindFirstChild("Lens", true)
+		local box = direct:FindFirstChildWhichIsA("TextBox", true)
+		if lens ~= nil and lens:IsA("GuiObject") and box ~= nil and box:IsA("TextBox") then
+			return direct, lens, box
+		end
 	end
-	local lens = gui:FindFirstChild("Lens")
-	local box = gui:FindFirstChildOfClass("TextBox")
-	if lens == nil or not lens:IsA("GuiObject") or box == nil or not box:IsA("TextBox") then
-		return gui, nil, nil
+	for _, sg in ipairs(playerGui:GetChildren()) do
+		if sg:IsA("ScreenGui") and sg.Enabled then
+			local lens = sg:FindFirstChild("Lens", true)
+			local box = sg:FindFirstChildWhichIsA("TextBox", true)
+			if lens ~= nil and lens:IsA("GuiObject") and box ~= nil and box:IsA("TextBox") then
+				return sg, lens, box
+			end
+		end
 	end
-	return gui, lens, box
+	if direct ~= nil and direct:IsA("ScreenGui") then
+		return direct, nil, nil
+	end
+	return nil, nil, nil
 end
 
 local function findBestLensWord(lens)
