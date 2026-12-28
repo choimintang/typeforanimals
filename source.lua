@@ -448,6 +448,10 @@ local function tryExitSeat(hum)
 end
 
 local function walkToNearestScopeLine(myGen)
+	local initQuiet = LocalPlayer:GetAttribute("CutsceneQuiet")
+	if initQuiet == true or initQuiet == "intro" then
+		return false, "Blocked (cutscene active)"
+	end
 	local _, initHum, initHrp = getCharacterParts()
 	if initHum == nil or initHrp == nil then
 		return false, "Character not ready"
@@ -498,6 +502,11 @@ local function walkToNearestScopeLine(myGen)
 		if LocalPlayer:GetAttribute("AfkTraining") == true then
 			stopWalkNow()
 			return false, "Blocked (AfkTraining active)"
+		end
+		local cutsceneQuiet = LocalPlayer:GetAttribute("CutsceneQuiet")
+		if cutsceneQuiet == true or cutsceneQuiet == "intro" then
+			stopWalkNow()
+			return false, "Blocked (cutscene active)"
 		end
 		if State.PauseWorldEvent and isWorldEventActive() then
 			stopWalkNow()
