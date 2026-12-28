@@ -1051,6 +1051,15 @@ local function findBestLensWord(lens)
 end
 
 local function submitWordToTypeHunt(myGen, gui, lens, box, word)
+	if box.TextEditable and not box:IsFocused() then
+		pcall(function()
+			box:CaptureFocus()
+		end)
+		task.wait(0.03)
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+			return false, "cancelled"
+		end
+	end
 	if box.Text ~= "" then
 		local clrOk, clrErr = pcall(function()
 			box.Text = ""
@@ -1059,11 +1068,11 @@ local function submitWordToTypeHunt(myGen, gui, lens, box, word)
 			warn("HuntHub TextBox clear failed: " .. tostring(clrErr))
 			return false, "clear failed"
 		end
-		task.wait(0.05)
+		task.wait(0.03)
 		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
 			return false, "cancelled"
 		end
-		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil or not lens.Visible then
+		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
 			return false, "session closed"
 		end
 	end
@@ -1074,84 +1083,56 @@ local function submitWordToTypeHunt(myGen, gui, lens, box, word)
 		warn("HuntHub TextBox set failed: " .. tostring(setErr))
 		return false, "set failed"
 	end
-	if LocalPlayer:GetAttribute("AutoEnter") == true then
-		task.wait(0.12)
-		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
-			return false, "cancelled"
-		end
-		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
-			return false, "session closed"
-		end
-		if not lens.Visible then
-			return true, "autoenter"
-		end
-	else
-		task.wait(0.05)
-		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
-			return false, "cancelled"
-		end
-		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
-			return false, "session closed"
-		end
-		if not lens.Visible then
-			return true, "accepted"
-		end
+	task.wait(0.05)
+	if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+		return false, "cancelled"
 	end
-	if box.Text ~= word then
-		return false, "rejected"
+	if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
+		return false, "session closed"
+	end
+	if not lens.Visible or box.Text == "" then
+		return true, "autoenter"
 	end
 	if box.TextEditable then
-		if not box:IsFocused() then
-			local focOk, focErr = pcall(function()
-				box:CaptureFocus()
-			end)
-			if not focOk then
-				warn("HuntHub CaptureFocus failed: " .. tostring(focErr))
-			end
-			task.wait(0.04)
-			if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
-				return false, "cancelled"
-			end
-			if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
-				return false, "session closed"
-			end
-			if not lens.Visible then
-				return true, "accepted"
-			end
-		end
-		local relOk, relErr = pcall(function()
+		pcall(function()
 			box:ReleaseFocus(true)
 		end)
-		if not relOk then
-			warn("HuntHub ReleaseFocus failed: " .. tostring(relErr))
-		end
-		task.wait(0.15)
+		task.wait(0.08)
 		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
 			return false, "cancelled"
 		end
-		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
-			return false, "session closed"
-		end
-		if not lens.Visible then
+		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil or not lens.Visible or box.Text == "" then
 			return true, "submitted"
 		end
-	elseif type(firesignal) ~= "function" then
-		return false, "firesignal unavailable"
 	end
-	if box.Text == word and type(firesignal) == "function" then
-		local sigOk, sigErr = pcall(firesignal, box.FocusLost, true)
-		if not sigOk then
-			warn("HuntHub FocusLost firesignal failed: " .. tostring(sigErr))
-		end
-		task.wait(0.15)
+	if type(firesignal) == "function" then
+		pcall(firesignal, box.FocusLost, true)
+		task.wait(0.08)
 		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
 			return false, "cancelled"
 		end
-		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
-			return false, "session closed"
-		end
-		if not lens.Visible then
+		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil or not lens.Visible or box.Text == "" then
 			return true, "firesignal"
+		end
+	end
+	local vimOk, vim = pcall(function()
+		return game:GetService("VirtualInputManager")
+	end)
+	if vimOk and vim ~= nil then
+		pcall(function()
+			if box.TextEditable and not box:IsFocused() then
+				box:CaptureFocus()
+			end
+			vim:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+			task.wait(0.02)
+			vim:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+		end)
+		task.wait(0.1)
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+			return false, "cancelled"
+		end
+		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil or not lens.Visible or box.Text == "" then
+			return true, "return"
 		end
 	end
 	return false, "unaccepted"
