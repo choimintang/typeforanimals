@@ -36,8 +36,10 @@ local Defaults = {
 	LegitWalk = true,
 	ArriveRadius = 4,
 	WalkTimeout = 15,
+	AutoCycle = false,
+	TrainSeconds = 60,
+	HuntSeconds = 60,
 	AutoEquipBest = false,
-	EquipBestInterval = 60,
 	AntiAfk = false,
 }
 
@@ -79,8 +81,10 @@ local State = {
 	LegitWalk = Defaults.LegitWalk,
 	ArriveRadius = Defaults.ArriveRadius,
 	WalkTimeout = Defaults.WalkTimeout,
+	AutoCycle = Defaults.AutoCycle,
+	TrainSeconds = Defaults.TrainSeconds,
+	HuntSeconds = Defaults.HuntSeconds,
 	AutoEquipBest = Defaults.AutoEquipBest,
-	EquipBestInterval = Defaults.EquipBestInterval,
 	AntiAfk = Defaults.AntiAfk,
 }
 
@@ -90,10 +94,12 @@ local CONFIG_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".rfld"
 
 local Runtime = {
 	Unloaded = false,
+	CycleGen = 0,
 	HuntGen = 0,
 	TypeGen = 0,
 	PetGen = 0,
 	ResetGen = 0,
+	CycleTask = nil,
 	HuntTask = nil,
 	TypeTask = nil,
 	PetTask = nil,
@@ -1619,7 +1625,220 @@ local function runEquipBestProbe()
 	end
 end
 
-local function startEquipBestLoop(skipImmediate)
+local function getOwnedAfkStation()
+	local stations = workspace:FindFirstChild("AfkStations")
+	if stations == nil then
+		return nil, nil
+	end
+	for _, model in ipairs(stations:GetChildren()) do
+		if model:IsA("Model") and model:GetAttribute("Owner") == LocalPlayer.UserId and model:GetAttribute("Admin") ~= true then
+			local origin = model:GetAttribute("Origin")
+			if typeof(origin) == "CFrame" then
+				return model, origin.Position
+			end
+			local zone = model:FindFirstChild("Zone")
+			if zone ~= nil then
+				local p = zone:FindFirstChildWhichIsA("BasePart", true)
+				if p ~= nil then
+					return model, p.Position
+				end
+			end
+		end
+	end
+	return nil, nil
+end
+
+local function walkToPos(myGen, targetPos, label)
+	local _, hum, hrp = getCharacterParts()
+	if hum == nil or hrp == nil then
+		return false
+	end
+	if hum.Sit or hum.SeatPart ~= nil then
+		if not tryExitSeat(hum) then
+			return false
+		end
+		_, hum, hrp = getCharacterParts()
+		if hum == nil or hrp == nil then
+			return false
+		end
+	end
+	if hrp.Anchored then
+		return false
+	end
+	local arriveRadius = clampNumber(State.ArriveRadius, 2, 12, Defaults.ArriveRadius)
+	if xzDistance(hrp.Position, targetPos) <= arriveRadius then
+		return true
+	end
+	local timeout = clampNumber(State.WalkTimeout, 5, 45, Defaults.WalkTimeout)
+	local startedAt = os.clock()
+	local lastCheckAt = startedAt
+	local lastCheckPos = hrp.Position
+	local stuckCount = 0
+	Runtime.Walking = true
+	pcall(function()
+		hum:MoveTo(targetPos)
+	end)
+	while not Runtime.Unloaded and myGen == Runtime.CycleGen and State.AutoCycle do
+		task.wait(0.25)
+		if Runtime.Unloaded or myGen ~= Runtime.CycleGen or not State.AutoCycle then
+			stopWalkNow()
+			return false
+		end
+		local _, curHum, curHrp = getCharacterParts()
+		if curHum == nil or curHrp == nil then
+			Runtime.Walking = false
+			return false
+		end
+		if curHum.Sit or curHum.SeatPart ~= nil then
+			tryExitSeat(curHum)
+			pcall(function()
+				curHum:MoveTo(targetPos)
+			end)
+		end
+		local dist = xzDistance(curHrp.Position, targetPos)
+		if dist <= arriveRadius then
+			stopWalkNow()
+			return true
+		end
+		if os.clock() - startedAt >= timeout then
+			stopWalkNow()
+			return false
+		end
+		setStatus(string.format("%s (%.1f studs)", label, dist))
+		local now = os.clock()
+		if now - lastCheckAt >= 1.0 then
+			local moved = xzDistance(curHrp.Position, lastCheckPos)
+			lastCheckAt = now
+			lastCheckPos = curHrp.Position
+			if moved < 0.75 then
+				stuckCount = stuckCount + 1
+				if stuckCount > 3 then
+					stopWalkNow()
+					return false
+				end
+				local dx = targetPos.X - curHrp.Position.X
+				local dz = targetPos.Z - curHrp.Position.Z
+				local len = math.sqrt(dx * dx + dz * dz)
+				local side = (stuckCount % 2 == 1) and 1 or -1
+				local detourPos = targetPos
+				if len > 0.01 then
+					detourPos = curHrp.Position + Vector3.new((-dz / len) * 4 * side, 0, (dx / len) * 4 * side)
+				end
+				pcall(function()
+					curHum.Jump = true
+					curHum:MoveTo(detourPos)
+				end)
+				task.wait(0.35)
+				local _, rHum = getCharacterParts()
+				if rHum ~= nil then
+					pcall(function()
+						rHum:MoveTo(targetPos)
+					end)
+				end
+			else
+				stuckCount = 0
+			end
+		end
+	end
+	stopWalkNow()
+	return false
+end
+
+local function triggerAfkBoost2x()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local gui = pg and pg:FindFirstChild("AfkStation")
+	if gui and gui:IsA("ScreenGui") and gui.Enabled then
+		for _, child in ipairs(gui:GetChildren()) do
+			if child.Name == "Tap" then
+				local btn = child:FindFirstChild("Button")
+				if btn and btn:IsA("GuiButton") and type(firesignal) == "function" then
+					pcall(firesignal, btn.Activated)
+					return true
+				end
+			end
+		end
+	end
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local afkBoost = remotes and remotes:FindFirstChild("AfkBoost")
+	if afkBoost and afkBoost:IsA("RemoteEvent") then
+		local ok = pcall(function()
+			afkBoost:FireServer()
+		end)
+		return ok
+	end
+	return false
+end
+
+local function leaveAfkStation()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local gui = pg and pg:FindFirstChild("AfkStation")
+	if gui and gui:IsA("ScreenGui") and gui.Enabled then
+		local bottom = gui:FindFirstChild("Bottom")
+		local leaveBtn = bottom and bottom:FindFirstChild("Leave")
+		if leaveBtn and leaveBtn:IsA("GuiButton") and type(firesignal) == "function" then
+			pcall(firesignal, leaveBtn.Activated)
+			return
+		end
+	end
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local afkLeave = remotes and remotes:FindFirstChild("AfkLeave")
+	if afkLeave and afkLeave:IsA("RemoteEvent") then
+		pcall(function()
+			afkLeave:FireServer()
+		end)
+	end
+end
+
+local function startAutoCycleLoop()
+	Runtime.CycleGen = Runtime.CycleGen + 1
+	local myGen = Runtime.CycleGen
+	stopWalkNow()
+	cancelThread(Runtime.CycleTask)
+	Runtime.CycleTask = nil
+	if not State.AutoCycle or Runtime.Unloaded then
+		State.AutoHunt = false
+		startAutoHuntLoop()
+		setStatus("Idle")
+		return
+	end
+	Runtime.CycleTask = task.spawn(function()
+		while not Runtime.Unloaded and myGen == Runtime.CycleGen and State.AutoCycle do
+			State.AutoHunt = false
+			startAutoHuntLoop()
+			local station, stationPos = getOwnedAfkStation()
+			if station == nil or stationPos == nil then
+				setStatus("No owned AfkStation found")
+				task.wait(2)
+			else
+				walkToPos(myGen, stationPos, "Walking to AfkStation")
+				local trainEnd = os.clock() + clampNumber(State.TrainSeconds, 5, 600, Defaults.TrainSeconds)
+				while not Runtime.Unloaded and myGen == Runtime.CycleGen and State.AutoCycle and os.clock() < trainEnd do
+					triggerAfkBoost2x()
+					setStatus(string.format("Training at bench (%ds left)", math.max(0, math.ceil(trainEnd - os.clock()))))
+					task.wait(0.5)
+				end
+			end
+			if Runtime.Unloaded or myGen ~= Runtime.CycleGen or not State.AutoCycle then
+				break
+			end
+			leaveAfkStation()
+			task.wait(0.5)
+			State.AutoHunt = true
+			startAutoHuntLoop()
+			local huntEnd = os.clock() + clampNumber(State.HuntSeconds, 5, 600, Defaults.HuntSeconds)
+			while not Runtime.Unloaded and myGen == Runtime.CycleGen and State.AutoCycle and os.clock() < huntEnd do
+				task.wait(0.5)
+			end
+			State.AutoHunt = false
+			startAutoHuntLoop()
+		end
+		if myGen == Runtime.CycleGen then
+			Runtime.CycleTask = nil
+		end
+	end)
+end
+
+local function startEquipBestLoop()
 	Runtime.PetGen = Runtime.PetGen + 1
 	local myGen = Runtime.PetGen
 	cancelThread(Runtime.PetTask)
@@ -1629,12 +1848,10 @@ local function startEquipBestLoop(skipImmediate)
 		return
 	end
 	Runtime.PetTask = task.spawn(function()
-		if not skipImmediate then
-			runEquipBestProbe()
-		end
-		local remaining = clampNumber(State.EquipBestInterval, 10, 300, Defaults.EquipBestInterval)
+		runEquipBestProbe()
+		local remaining = 60
 		while not Runtime.Unloaded and myGen == Runtime.PetGen and State.AutoEquipBest do
-			setPetStatus(string.format("%s | Next EquipBest in %ds", getPetCapText(), math.ceil(remaining)))
+			setPetStatus(string.format("%s | Next EquipBest in %ds", getPetCapText(), remaining))
 			task.wait(1)
 			if Runtime.Unloaded or myGen ~= Runtime.PetGen or not State.AutoEquipBest then
 				break
@@ -1642,7 +1859,7 @@ local function startEquipBestLoop(skipImmediate)
 			remaining = remaining - 1
 			if remaining <= 0 then
 				runEquipBestProbe()
-				remaining = clampNumber(State.EquipBestInterval, 10, 300, Defaults.EquipBestInterval)
+				remaining = 60
 			end
 		end
 		if myGen == Runtime.PetGen then
@@ -1702,14 +1919,17 @@ local function resetAllDefaults()
 	safeSetElement(el.LegitWalk, Defaults.LegitWalk)
 	safeSetElement(el.ArriveRadius, Defaults.ArriveRadius)
 	safeSetElement(el.WalkTimeout, Defaults.WalkTimeout)
+	safeSetElement(el.AutoCycle, Defaults.AutoCycle)
+	safeSetElement(el.TrainSeconds, Defaults.TrainSeconds)
+	safeSetElement(el.HuntSeconds, Defaults.HuntSeconds)
 	safeSetElement(el.AutoEquipBest, Defaults.AutoEquipBest)
-	safeSetElement(el.EquipBestInterval, Defaults.EquipBestInterval)
 	safeSetElement(el.AntiAfk, Defaults.AntiAfk)
 	Runtime.Resetting = false
 	if prevLucky ~= Defaults.LuckySwitch then
 		syncLuckySwitchRemote(Defaults.LuckySwitch)
 	end
 	setAntiAfk(Defaults.AntiAfk)
+	startAutoCycleLoop()
 	startAutoHuntLoop()
 	startAutoTypeLoop()
 	startEquipBestLoop()
@@ -1754,6 +1974,7 @@ local function cleanup()
 		return
 	end
 	Runtime.Unloaded = true
+	Runtime.CycleGen = Runtime.CycleGen + 1
 	Runtime.HuntGen = Runtime.HuntGen + 1
 	Runtime.TypeGen = Runtime.TypeGen + 1
 	Runtime.PetGen = Runtime.PetGen + 1
@@ -1762,9 +1983,11 @@ local function cleanup()
 	Runtime.Resetting = false
 	Runtime.TypeStuckSince = 0
 	stopWalkNow()
+	cancelThread(Runtime.CycleTask)
 	cancelThread(Runtime.HuntTask)
 	cancelThread(Runtime.TypeTask)
 	cancelThread(Runtime.PetTask)
+	Runtime.CycleTask = nil
 	Runtime.HuntTask = nil
 	Runtime.TypeTask = nil
 	Runtime.PetTask = nil
@@ -1861,6 +2084,49 @@ Runtime.Elements.HuntMode = HuntTab:CreateDropdown({
 		if State.AutoHunt then
 			startAutoHuntLoop()
 		end
+	end,
+})
+
+Runtime.Elements.AutoCycle = HuntTab:CreateToggle({
+	Name = "Auto Cycle (Train + Hunt)",
+	CurrentValue = State.AutoCycle,
+	Flag = "AutoCycle",
+	Callback = function(value)
+		if Runtime.Resetting then
+			return
+		end
+		State.AutoCycle = value == true
+		startAutoCycleLoop()
+	end,
+})
+
+Runtime.Elements.TrainSeconds = HuntTab:CreateSlider({
+	Name = "Train Seconds",
+	Range = { 5, 600 },
+	Increment = 5,
+	Suffix = "s",
+	CurrentValue = State.TrainSeconds,
+	Flag = "TrainSeconds",
+	Callback = function(value)
+		if Runtime.Resetting then
+			return
+		end
+		State.TrainSeconds = clampNumber(value, 5, 600, Defaults.TrainSeconds)
+	end,
+})
+
+Runtime.Elements.HuntSeconds = HuntTab:CreateSlider({
+	Name = "Hunt Seconds",
+	Range = { 5, 600 },
+	Increment = 5,
+	Suffix = "s",
+	CurrentValue = State.HuntSeconds,
+	Flag = "HuntSeconds",
+	Callback = function(value)
+		if Runtime.Resetting then
+			return
+		end
+		State.HuntSeconds = clampNumber(value, 5, 600, Defaults.HuntSeconds)
 	end,
 })
 
@@ -2062,24 +2328,6 @@ Runtime.Elements.AutoEquipBest = PetsTab:CreateToggle({
 		end
 		State.AutoEquipBest = value == true
 		startEquipBestLoop()
-	end,
-})
-
-Runtime.Elements.EquipBestInterval = PetsTab:CreateSlider({
-	Name = "Equip Best Interval",
-	Range = { 10, 300 },
-	Increment = 5,
-	Suffix = "s",
-	CurrentValue = State.EquipBestInterval,
-	Flag = "EquipBestInterval",
-	Callback = function(value)
-		if Runtime.Resetting then
-			return
-		end
-		State.EquipBestInterval = clampNumber(value, 10, 300, Defaults.EquipBestInterval)
-		if State.AutoEquipBest then
-			startEquipBestLoop(true)
-		end
 	end,
 })
 
