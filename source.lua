@@ -100,6 +100,9 @@ local Runtime = {
 	Walking = false,
 	Resetting = false,
 	SeatExitAt = 0,
+	LastCutsceneSkipAt = 0,
+	ShotCutsceneMod = nil,
+	ShotCutsceneFailAt = 0,
 	SharedCache = {},
 	SharedFailAt = {},
 	Remotes = {},
@@ -220,22 +223,6 @@ local function notifyUser(title, content, duration)
 	end
 end
 
-local function syncLuckySwitchRemote(enabled)
-	if Runtime.Unloaded then
-		return
-	end
-	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-	local luckyRemote = remotes and remotes:FindFirstChild("LuckyTypeSwitch")
-	if luckyRemote ~= nil and luckyRemote.Parent ~= nil and luckyRemote:IsA("RemoteEvent") then
-		local ok, err = pcall(function()
-			luckyRemote:FireServer(enabled == true)
-		end)
-		if not ok then
-			warn("HuntHub LuckyTypeSwitch failed: " .. tostring(err))
-		end
-	end
-end
-
 local function cancelThread(handle)
 	if type(handle) == "thread" and handle ~= coroutine.running() then
 		local ok, err = pcall(task.cancel, handle)
@@ -316,6 +303,88 @@ local function loadSharedModule(modName)
 	Runtime.SharedFailAt[modName] = nil
 	Runtime.SharedCache[modName] = result
 	return result
+end
+
+local function loadShotCutsceneModule()
+	if type(Runtime.ShotCutsceneMod) == "table" then
+		return Runtime.ShotCutsceneMod
+	end
+	local now = os.clock()
+	if now < Runtime.ShotCutsceneFailAt then
+		return nil
+	end
+	local ps = LocalPlayer:FindFirstChildOfClass("PlayerScripts")
+	if ps == nil then
+		return nil
+	end
+	local clientFolder = ps:FindFirstChild("Client")
+	local mod = (clientFolder and clientFolder:FindFirstChild("ShotCutscene")) or ps:FindFirstChild("ShotCutscene", true)
+	if mod == nil or not mod:IsA("ModuleScript") then
+		Runtime.ShotCutsceneFailAt = now + 5
+		return nil
+	end
+	local ok, result = pcall(require, mod)
+	if not ok or type(result) ~= "table" then
+		Runtime.ShotCutsceneFailAt = now + 5
+		warn("HuntHub ShotCutscene require failed: " .. tostring(result))
+		return nil
+	end
+	Runtime.ShotCutsceneFailAt = 0
+	Runtime.ShotCutsceneMod = result
+	return result
+end
+
+local function trySkipCutscene()
+	if Runtime.Unloaded or not State.SkipCutscene then
+		return false
+	end
+	local now = os.clock()
+	if now - Runtime.LastCutsceneSkipAt < 0.2 then
+		return false
+	end
+	local quiet = LocalPlayer:GetAttribute("CutsceneQuiet")
+	if quiet ~= true and quiet ~= "intro" then
+		return false
+	end
+	local cutscene = loadShotCutsceneModule()
+	if cutscene == nil then
+		return false
+	end
+	local playing = false
+	if type(cutscene.isPlaying) == "function" then
+		local okPlay, resPlay = pcall(cutscene.isPlaying)
+		if okPlay and resPlay == true then
+			playing = true
+		end
+	end
+	if not playing then
+		return false
+	end
+	if type(cutscene.cancel) == "function" then
+		Runtime.LastCutsceneSkipAt = now
+		local okCancel, errCancel = pcall(cutscene.cancel)
+		if okCancel then
+			return true
+		end
+		warn("HuntHub ShotCutscene cancel failed: " .. tostring(errCancel))
+	end
+	return false
+end
+
+local function syncLuckySwitchRemote(enabled)
+	if Runtime.Unloaded then
+		return
+	end
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local luckyRemote = remotes and remotes:FindFirstChild("LuckyTypeSwitch")
+	if luckyRemote ~= nil and luckyRemote.Parent ~= nil and luckyRemote:IsA("RemoteEvent") then
+		local ok, err = pcall(function()
+			luckyRemote:FireServer(enabled == true)
+		end)
+		if not ok then
+			warn("HuntHub LuckyTypeSwitch failed: " .. tostring(err))
+		end
+	end
 end
 
 local function getWorldEventAttrName()
@@ -472,6 +541,7 @@ local function walkToNearestScopeLine(myGen)
 	end
 	local initQuiet = LocalPlayer:GetAttribute("CutsceneQuiet")
 	if initQuiet == true or initQuiet == "intro" then
+		trySkipCutscene()
 		return false, "Blocked (cutscene active)"
 	end
 	local _, initHum, initHrp = getCharacterParts()
@@ -533,6 +603,7 @@ local function walkToNearestScopeLine(myGen)
 		end
 		local cutsceneQuiet = LocalPlayer:GetAttribute("CutsceneQuiet")
 		if cutsceneQuiet == true or cutsceneQuiet == "intro" then
+			trySkipCutscene()
 			stopWalkNow()
 			return false, "Blocked (cutscene active)"
 		end
@@ -1329,6 +1400,7 @@ local function fireAtTarget()
 	end
 	local cutsceneQuiet = LocalPlayer:GetAttribute("CutsceneQuiet")
 	if cutsceneQuiet == true or cutsceneQuiet == "intro" then
+		trySkipCutscene()
 		setStatus("Blocked (cutscene active)")
 		return 0.5
 	end
@@ -1698,6 +1770,8 @@ local function cleanup()
 	Runtime.TypeTask = nil
 	Runtime.PetTask = nil
 	Runtime.ListenersBound = false
+	Runtime.ShotCutsceneMod = nil
+	Runtime.ShotCutsceneFailAt = 0
 	table.clear(Runtime.PendingIds)
 	table.clear(Runtime.SkipIds)
 	table.clear(Runtime.TypeSkipWords)
@@ -1813,6 +1887,9 @@ Runtime.Elements.SkipCutscene = HuntTab:CreateToggle({
 			return
 		end
 		State.SkipCutscene = value == true
+		if State.SkipCutscene then
+			task.spawn(trySkipCutscene)
+		end
 	end,
 })
 
@@ -2038,7 +2115,7 @@ SettingsTab:CreateButton({
 })
 
 SettingsTab:CreateSection("Build Info")
-SettingsTab:CreateLabel("Batch 2 Complete | Hunt + Eggs + Lucky + EquipBest")
+SettingsTab:CreateLabel("Hunt Hub Rewrite | Hunt + Eggs + Lucky + EquipBest + CutsceneSkip")
 
 local weConn = ReplicatedStorage:GetAttributeChangedSignal(getWorldEventAttrName()):Connect(function()
 	if not Runtime.Unloaded then
@@ -2053,6 +2130,13 @@ local zoomCapConn = ReplicatedStorage:GetAttributeChangedSignal("ZoomCap"):Conne
 	end
 end)
 table.insert(Runtime.Connections, zoomCapConn)
+
+local quietConn = LocalPlayer:GetAttributeChangedSignal("CutsceneQuiet"):Connect(function()
+	if not Runtime.Unloaded and State.SkipCutscene then
+		task.spawn(trySkipCutscene)
+	end
+end)
+table.insert(Runtime.Connections, quietConn)
 
 for _, attrName in ipairs({ "ScopeZoom", "FarmLevel", "PassPen" }) do
 	local attrConn = LocalPlayer:GetAttributeChangedSignal(attrName):Connect(function()
