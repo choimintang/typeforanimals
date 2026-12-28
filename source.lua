@@ -28,6 +28,7 @@ local Defaults = {
 	LuckySwitch = false,
 	PauseWorldEvent = true,
 	TargetFilter = "All Animals",
+	MinTier = "Any",
 	ExtraShotDelay = 0.05,
 	LegitWalk = true,
 	ArriveRadius = 4,
@@ -39,6 +40,26 @@ local Defaults = {
 
 local HuntModes = { "TypeHunt (Instant)", "TypeHunt (Normal)", "Scope Shot" }
 local TargetFilters = { "All Animals", "Non-Rare Only", "Rare Only" }
+local MinTiers = {
+	"Any",
+	"Common",
+	"Uncommon",
+	"Rare",
+	"Epic",
+	"Legendary",
+	"Mythic",
+	"Humanoid",
+	"Secret",
+	"Ancient",
+	"Divine",
+	"Ethereal",
+	"Cosmic",
+	"Eternal",
+	"Infinite",
+	"Mystery",
+	"Scaled",
+	"Event",
+}
 
 local State = {
 	HuntMode = Defaults.HuntMode,
@@ -47,6 +68,7 @@ local State = {
 	LuckySwitch = Defaults.LuckySwitch,
 	PauseWorldEvent = Defaults.PauseWorldEvent,
 	TargetFilter = Defaults.TargetFilter,
+	MinTier = Defaults.MinTier,
 	ExtraShotDelay = Defaults.ExtraShotDelay,
 	LegitWalk = Defaults.LegitWalk,
 	ArriveRadius = Defaults.ArriveRadius,
@@ -337,9 +359,34 @@ local function stopWalkNow()
 	end
 end
 
+local function isOverScopeZone(pos)
+	local scopeReach = loadSharedModule("ScopeReach")
+	if scopeReach == nil or type(scopeReach.lines) ~= "function" then
+		return false
+	end
+	local okLines, lines = pcall(scopeReach.lines)
+	if not okLines or type(lines) ~= "table" then
+		return false
+	end
+	for _, part in ipairs(lines) do
+		if typeof(part) == "Instance" and part.Parent ~= nil and part:IsA("BasePart") then
+			local localPos = part.CFrame:PointToObjectSpace(pos)
+			local half = part.Size / 2
+			if math.abs(localPos.X) <= half.X
+				and math.abs(localPos.Z) <= half.Z
+				and localPos.Y >= -half.Y
+				and localPos.Y <= half.Y + 8
+			then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 local function getNearestScopeLine(fromPos)
 	local scopeReach = loadSharedModule("ScopeReach")
-	if scopeReach == nil or type(scopeReach.lines) ~= "function" or type(scopeReach.lineOf) ~= "function" then
+	if scopeReach == nil or type(scopeReach.lines) ~= "function" then
 		return nil, math.huge, "ScopeReach unavailable"
 	end
 	local okLines, lines = pcall(scopeReach.lines)
@@ -350,8 +397,17 @@ local function getNearestScopeLine(fromPos)
 	local bestDist = math.huge
 	for _, part in ipairs(lines) do
 		if typeof(part) == "Instance" and part.Parent ~= nil and part:IsA("BasePart") then
-			local lineOk, linePos = pcall(scopeReach.lineOf, part)
-			if lineOk and typeof(linePos) == "Vector3" and isFiniteNumber(linePos.X) and isFiniteNumber(linePos.Z) then
+			local half = part.Size / 2
+			local padX = math.max(half.X - 0.5, 0)
+			local padZ = math.max(half.Z - 0.5, 0)
+			local localPos = part.CFrame:PointToObjectSpace(fromPos)
+			local clamped = Vector3.new(
+				math.clamp(localPos.X, -padX, padX),
+				half.Y,
+				math.clamp(localPos.Z, -padZ, padZ)
+			)
+			local linePos = part.CFrame:PointToWorldSpace(clamped)
+			if isFiniteNumber(linePos.X) and isFiniteNumber(linePos.Y) and isFiniteNumber(linePos.Z) then
 				local dist = xzDistance(fromPos, linePos)
 				if isFiniteNumber(dist) and dist < bestDist then
 					bestDist = dist
@@ -407,6 +463,12 @@ local function walkToNearestScopeLine(myGen)
 		if initHum == nil or initHrp == nil then
 			return false, "Character lost"
 		end
+	end
+	if isOverScopeZone(initHrp.Position) then
+		return true, "At ScopeZone"
+	end
+	if initHrp.Anchored then
+		return false, "Character anchored"
 	end
 	local targetPos, initDist, lineErr = getNearestScopeLine(initHrp.Position)
 	if targetPos == nil then
@@ -472,6 +534,14 @@ local function walkToNearestScopeLine(myGen)
 				warn("HuntHub seat resume MoveTo failed: " .. tostring(resumeErr))
 			end
 			lastMoveIssueAt = os.clock()
+		end
+		if isOverScopeZone(hrp.Position) then
+			stopWalkNow()
+			return true, "At ScopeZone"
+		end
+		if hrp.Anchored then
+			stopWalkNow()
+			return false, "Character anchored"
 		end
 		local dist = xzDistance(hrp.Position, targetPos)
 		if dist <= arriveRadius then
@@ -717,26 +787,34 @@ local function pruneIdMap(map, now)
 	end
 end
 
-local function matchesTargetFilter(eggs, animalName)
-	if State.TargetFilter == "All Animals" then
-		return true
+local function matchesTargetFilter(eggs, herd, animalName)
+	if State.TargetFilter ~= "All Animals" then
+		if herd == nil or type(herd.isRare) ~= "function" then
+			return false
+		end
+		local rareOk, isRare = pcall(herd.isRare, animalName)
+		if not rareOk or type(isRare) ~= "boolean" then
+			return false
+		end
+		if State.TargetFilter == "Rare Only" and not isRare then
+			return false
+		elseif State.TargetFilter == "Non-Rare Only" and isRare then
+			return false
+		end
 	end
-	if type(eggs.tierOf) ~= "function" or type(eggs.TierRank) ~= "table" then
-		return false
-	end
-	local tierOk, tier = pcall(eggs.tierOf, animalName)
-	if not tierOk or type(tier) ~= "string" then
-		return false
-	end
-	local rank = eggs.TierRank[tier]
-	local rareRank = eggs.TierRank.Rare
-	if not isFiniteNumber(rank) or not isFiniteNumber(rareRank) then
-		return false
-	end
-	if State.TargetFilter == "Rare Only" then
-		return rank >= rareRank
-	elseif State.TargetFilter == "Non-Rare Only" then
-		return rank < rareRank
+	if State.MinTier ~= "Any" then
+		if type(eggs.tierOf) ~= "function" or type(eggs.TierRank) ~= "table" then
+			return false
+		end
+		local tierOk, tier = pcall(eggs.tierOf, animalName)
+		if not tierOk or type(tier) ~= "string" then
+			return false
+		end
+		local rank = eggs.TierRank[tier]
+		local minRank = eggs.TierRank[State.MinTier]
+		if not isFiniteNumber(rank) or not isFiniteNumber(minRank) or rank < minRank then
+			return false
+		end
 	end
 	return true
 end
@@ -748,11 +826,18 @@ local function findBestTarget()
 	end
 	local eggs = loadSharedModule("Eggs")
 	local scopeReach = loadSharedModule("ScopeReach")
+	local herd = loadSharedModule("Herd")
 	if eggs == nil or type(eggs.isAnimal) ~= "function" then
 		return nil, nil, nil, "Shared.Eggs.isAnimal missing"
 	end
 	if scopeReach == nil or type(scopeReach.canShoot) ~= "function" then
 		return nil, nil, nil, "Shared.ScopeReach.canShoot missing"
+	end
+	if State.TargetFilter ~= "All Animals" and (herd == nil or type(herd.isRare) ~= "function") then
+		return nil, nil, nil, "Shared.Herd.isRare missing"
+	end
+	if State.MinTier ~= "Any" and (type(eggs.tierOf) ~= "function" or type(eggs.TierRank) ~= "table") then
+		return nil, nil, nil, "Shared.Eggs.TierRank missing"
 	end
 	local _, _, hrp = getCharacterParts()
 	local origin = hrp ~= nil and hrp.Position or nil
@@ -772,7 +857,7 @@ local function findBestTarget()
 		if not animalOk or isAnimal ~= true then
 			continue
 		end
-		if not matchesTargetFilter(eggs, child.Name) then
+		if not matchesTargetFilter(eggs, herd, child.Name) then
 			continue
 		end
 		local pivotOk, pivot = pcall(child.GetPivot, child)
@@ -880,7 +965,8 @@ local function fireAtTarget()
 		return 0.5
 	end
 	local extra = clampNumber(State.ExtraShotDelay, 0, 2, Defaults.ExtraShotDelay)
-	Runtime.PendingIds[herdId] = now + 3
+	local pendingGap = isFiniteNumber(herd.KillLock) and math.max(3, herd.KillLock) or 4
+	Runtime.PendingIds[herdId] = now + pendingGap
 	Runtime.NextShotAt = os.clock() + herd.ShotCooldown + 0.05 + extra
 	setStatus(string.format("Shot %s%s | Caught: %d", targetModel.Name, (not autoMode and useLucky) and " [Lucky]" or "", Runtime.CaughtCount))
 	return 0.05
@@ -1069,6 +1155,7 @@ local function resetAllDefaults()
 	safeSetElement(el.LuckySwitch, Defaults.LuckySwitch)
 	safeSetElement(el.PauseWorldEvent, Defaults.PauseWorldEvent)
 	safeSetElement(el.TargetFilter, { Defaults.TargetFilter })
+	safeSetElement(el.MinTier, { Defaults.MinTier })
 	safeSetElement(el.ExtraShotDelay, Defaults.ExtraShotDelay)
 	safeSetElement(el.LegitWalk, Defaults.LegitWalk)
 	safeSetElement(el.ArriveRadius, Defaults.ArriveRadius)
@@ -1291,6 +1378,20 @@ Runtime.Elements.TargetFilter = HuntTab:CreateDropdown({
 	end,
 })
 
+Runtime.Elements.MinTier = HuntTab:CreateDropdown({
+	Name = "Min Tier",
+	Options = MinTiers,
+	CurrentOption = { State.MinTier },
+	MultipleOptions = false,
+	Flag = "MinTier",
+	Callback = function(option)
+		if Runtime.Resetting then
+			return
+		end
+		State.MinTier = validateChoice(option, MinTiers, Defaults.MinTier)
+	end,
+})
+
 Runtime.Elements.ExtraShotDelay = HuntTab:CreateSlider({
 	Name = "Extra Shot Delay",
 	Range = { 0, 2 },
@@ -1422,6 +1523,15 @@ local weConn = ReplicatedStorage:GetAttributeChangedSignal(getWorldEventAttrName
 	end
 end)
 table.insert(Runtime.Connections, weConn)
+
+for _, attrName in ipairs({ "ScopeZoom", "FarmLevel", "PassPen" }) do
+	local attrConn = LocalPlayer:GetAttributeChangedSignal(attrName):Connect(function()
+		if not Runtime.Unloaded then
+			refreshLimitSummary()
+		end
+	end)
+	table.insert(Runtime.Connections, attrConn)
+end
 
 task.spawn(refreshLimitSummary)
 
