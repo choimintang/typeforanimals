@@ -482,16 +482,16 @@ local function getNearestScopeLine(fromPos)
 	local bestDist = math.huge
 	for _, part in ipairs(lines) do
 		if typeof(part) == "Instance" and part.Parent ~= nil and part:IsA("BasePart") then
-			local half = part.Size / 2
-			local padX = math.max(half.X - 0.5, 0)
-			local padZ = math.max(half.Z - 0.5, 0)
-			local localPos = part.CFrame:PointToObjectSpace(fromPos)
-			local clamped = Vector3.new(
-				math.clamp(localPos.X, -padX, padX),
-				half.Y,
-				math.clamp(localPos.Z, -padZ, padZ)
-			)
-			local linePos = part.CFrame:PointToWorldSpace(clamped)
+			local linePos = nil
+			if type(scopeReach.lineOf) == "function" then
+				local okLine, centerPos = pcall(scopeReach.lineOf, part)
+				if okLine and typeof(centerPos) == "Vector3" then
+					linePos = centerPos
+				end
+			end
+			if linePos == nil then
+				linePos = (part.CFrame * CFrame.new(0, part.Size.Y / 2, 0)).Position
+			end
 			if isFiniteNumber(linePos.X) and isFiniteNumber(linePos.Y) and isFiniteNumber(linePos.Z) then
 				local dist = xzDistance(fromPos, linePos)
 				if isFiniteNumber(dist) and dist < bestDist then
@@ -1333,7 +1333,9 @@ local function findBestTarget()
 	local bestModel = nil
 	local bestId = nil
 	local bestPos = nil
-	local bestScore = math.huge
+	local bestOdds = -1
+	local bestRank = -1
+	local bestDist = math.huge
 	for _, child in ipairs(herdView:GetChildren()) do
 		if not child:IsA("Model") then
 			continue
@@ -1372,12 +1374,40 @@ local function findBestTarget()
 		if not shootOk or canShoot ~= true then
 			continue
 		end
-		local score = origin ~= nil and xzDistance(origin, hitPos) or math.abs(hitPos.Z)
-		if score < bestScore then
+		local sizeVal = child:GetAttribute("Size") or child:GetAttribute("Scale") or 1
+		local mutVal = child:GetAttribute("Mutation")
+		local odds = 1
+		if herd ~= nil and type(herd.catchOdds) == "function" then
+			local okOdds, o = pcall(herd.catchOdds, child.Name, sizeVal, mutVal)
+			if okOdds and isFiniteNumber(o) then
+				odds = o
+			end
+		end
+		local rank = 0
+		if type(eggs.tierOf) == "function" and type(eggs.TierRank) == "table" then
+			local okTier, tier = pcall(eggs.tierOf, child.Name)
+			if okTier and type(tier) == "string" and isFiniteNumber(eggs.TierRank[tier]) then
+				rank = eggs.TierRank[tier]
+			end
+		end
+		local dist = origin ~= nil and xzDistance(origin, hitPos) or math.abs(hitPos.Z)
+		local better = false
+		if bestModel == nil then
+			better = true
+		elseif odds > bestOdds then
+			better = true
+		elseif odds == bestOdds and rank > bestRank then
+			better = true
+		elseif odds == bestOdds and rank == bestRank and dist < bestDist then
+			better = true
+		end
+		if better then
 			bestModel = child
 			bestId = herdId
 			bestPos = hitPos
-			bestScore = score
+			bestOdds = odds
+			bestRank = rank
+			bestDist = dist
 		end
 	end
 	if bestModel == nil then
