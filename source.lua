@@ -444,31 +444,6 @@ local function stopWalkNow()
 	end
 end
 
-local function isOverScopeZone(pos)
-	local scopeReach = loadSharedModule("ScopeReach")
-	if scopeReach == nil or type(scopeReach.lines) ~= "function" then
-		return false
-	end
-	local okLines, lines = pcall(scopeReach.lines)
-	if not okLines or type(lines) ~= "table" then
-		return false
-	end
-	for _, part in ipairs(lines) do
-		if typeof(part) == "Instance" and part.Parent ~= nil and part:IsA("BasePart") then
-			local localPos = part.CFrame:PointToObjectSpace(pos)
-			local half = part.Size / 2
-			if math.abs(localPos.X) <= half.X
-				and math.abs(localPos.Z) <= half.Z
-				and localPos.Y >= -half.Y
-				and localPos.Y <= half.Y + 8
-			then
-				return true
-			end
-		end
-	end
-	return false
-end
-
 local function getNearestScopeLine(fromPos)
 	local scopeReach = loadSharedModule("ScopeReach")
 	if scopeReach == nil or type(scopeReach.lines) ~= "function" then
@@ -552,7 +527,7 @@ local function walkToNearestScopeLine(myGen)
 		if not tryExitSeat(initHum) then
 			return false, "Seated; could not exit"
 		end
-		if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not (State.LegitWalk or State.AutoGoBack) then
+		if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt then
 			return false, "Walk cancelled"
 		end
 		_, initHum, initHrp = getCharacterParts()
