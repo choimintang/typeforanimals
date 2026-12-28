@@ -1066,7 +1066,7 @@ local function findBestLensWord(lens)
 		elseif rank == bestRank then
 			if isCurrent and not bestIsCurrent then
 				better = true
-			elseif isCurrent == bestIsCurrent and len < bestLen then
+			elseif isCurrent == bestIsCurrent and len > bestLen then
 				better = true
 			end
 		end
