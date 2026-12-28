@@ -522,7 +522,7 @@ local function walkToNearestScopeLine(myGen)
 		warn("HuntHub MoveTo start failed: " .. tostring(moveErr))
 		return false, "MoveTo failed"
 	end
-	while not Runtime.Unloaded and myGen == Runtime.HuntGen and State.AutoHunt and State.LegitWalk do
+	while not Runtime.Unloaded and myGen == Runtime.HuntGen and State.AutoHunt and (State.LegitWalk or State.AutoGoBack) do
 		if LocalPlayer:GetAttribute("AfkTraining") == true then
 			stopWalkNow()
 			return false, "Blocked (AfkTraining active)"
@@ -1029,14 +1029,32 @@ local function submitWordToTypeHunt(myGen, gui, lens, box, word)
 	if box.Text ~= word then
 		return false, "rejected"
 	end
-	if not box:IsFocused() then
-		local focOk, focErr = pcall(function()
-			box:CaptureFocus()
-		end)
-		if not focOk then
-			warn("HuntHub CaptureFocus failed: " .. tostring(focErr))
+	if box.TextEditable then
+		if not box:IsFocused() then
+			local focOk, focErr = pcall(function()
+				box:CaptureFocus()
+			end)
+			if not focOk then
+				warn("HuntHub CaptureFocus failed: " .. tostring(focErr))
+			end
+			task.wait(0.04)
+			if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+				return false, "cancelled"
+			end
+			if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
+				return false, "session closed"
+			end
+			if not lens.Visible then
+				return true, "accepted"
+			end
 		end
-		task.wait(0.04)
+		local relOk, relErr = pcall(function()
+			box:ReleaseFocus(true)
+		end)
+		if not relOk then
+			warn("HuntHub ReleaseFocus failed: " .. tostring(relErr))
+		end
+		task.wait(0.15)
 		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
 			return false, "cancelled"
 		end
@@ -1044,24 +1062,10 @@ local function submitWordToTypeHunt(myGen, gui, lens, box, word)
 			return false, "session closed"
 		end
 		if not lens.Visible then
-			return true, "accepted"
+			return true, "submitted"
 		end
-	end
-	local relOk, relErr = pcall(function()
-		box:ReleaseFocus(true)
-	end)
-	if not relOk then
-		warn("HuntHub ReleaseFocus failed: " .. tostring(relErr))
-	end
-	task.wait(0.15)
-	if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
-		return false, "cancelled"
-	end
-	if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
-		return false, "session closed"
-	end
-	if not lens.Visible then
-		return true, "submitted"
+	elseif type(firesignal) ~= "function" then
+		return false, "firesignal unavailable"
 	end
 	if box.Text == word and type(firesignal) == "function" then
 		local sigOk, sigErr = pcall(firesignal, box.FocusLost, true)
@@ -1290,6 +1294,9 @@ local function findBestTarget()
 		if not (isFiniteNumber(hitPos.X) and isFiniteNumber(hitPos.Y) and isFiniteNumber(hitPos.Z)) then
 			continue
 		end
+		if herd ~= nil and isFiniteNumber(herd.LeftX) and math.abs(hitPos.X) > herd.LeftX then
+			continue
+		end
 		local shootOk, canShoot = pcall(scopeReach.canShoot, LocalPlayer, hitPos.Z)
 		if not shootOk or canShoot ~= true then
 			continue
@@ -1318,6 +1325,11 @@ local function fireAtTarget()
 	end
 	if LocalPlayer:GetAttribute("TypingHunt") then
 		setStatus("Paused (TypeHunt active)")
+		return 0.5
+	end
+	local cutsceneQuiet = LocalPlayer:GetAttribute("CutsceneQuiet")
+	if cutsceneQuiet == true or cutsceneQuiet == "intro" then
+		setStatus("Blocked (cutscene active)")
 		return 0.5
 	end
 	if State.PauseWorldEvent and isWorldEventActive() then
