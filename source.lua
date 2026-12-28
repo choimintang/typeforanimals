@@ -24,6 +24,9 @@ end
 local Defaults = {
 	HuntMode = "TypeHunt (Instant)",
 	AutoHunt = false,
+	AutoType = false,
+	AutoTypeDelay = 0.15,
+	AutoGoBack = true,
 	SkipCutscene = true,
 	LuckySwitch = false,
 	PauseWorldEvent = true,
@@ -64,6 +67,9 @@ local MinTiers = {
 local State = {
 	HuntMode = Defaults.HuntMode,
 	AutoHunt = Defaults.AutoHunt,
+	AutoType = Defaults.AutoType,
+	AutoTypeDelay = Defaults.AutoTypeDelay,
+	AutoGoBack = Defaults.AutoGoBack,
 	SkipCutscene = Defaults.SkipCutscene,
 	LuckySwitch = Defaults.LuckySwitch,
 	PauseWorldEvent = Defaults.PauseWorldEvent,
@@ -85,9 +91,11 @@ local CONFIG_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".rfld"
 local Runtime = {
 	Unloaded = false,
 	HuntGen = 0,
+	TypeGen = 0,
 	PetGen = 0,
 	ResetGen = 0,
 	HuntTask = nil,
+	TypeTask = nil,
 	PetTask = nil,
 	Walking = false,
 	Resetting = false,
@@ -97,7 +105,10 @@ local Runtime = {
 	Remotes = {},
 	PendingIds = {},
 	SkipIds = {},
+	TypeSkipWords = {},
 	CaughtCount = 0,
+	TypeSubmitCount = 0,
+	TypeStuckSince = 0,
 	NextShotAt = 0,
 	ListenersBound = false,
 	Connections = {},
@@ -105,6 +116,7 @@ local Runtime = {
 	ResetArmedUntil = 0,
 	LastStatus = "",
 	LastLimit = "",
+	LastTypeStatus = "",
 	LastPetStatus = "",
 	LastResetStatus = "",
 	Rayfield = nil,
@@ -171,6 +183,10 @@ end
 
 local function setPetStatus(text)
 	safeSetLabel(Runtime.Elements.PetStatusLabel, "Pets: " .. text, "LastPetStatus")
+end
+
+local function setTypeStatus(text)
+	safeSetLabel(Runtime.Elements.TypeStatusLabel, "Type: " .. text, "LastTypeStatus")
 end
 
 local function setResetStatus(text)
@@ -448,6 +464,12 @@ local function tryExitSeat(hum)
 end
 
 local function walkToNearestScopeLine(myGen)
+	if LocalPlayer:GetAttribute("AfkTraining") == true then
+		return false, "Blocked (AfkTraining active)"
+	end
+	if LocalPlayer:GetAttribute("TypingHunt") then
+		return false, "Paused (TypeHunt active)"
+	end
 	local initQuiet = LocalPlayer:GetAttribute("CutsceneQuiet")
 	if initQuiet == true or initQuiet == "intro" then
 		return false, "Blocked (cutscene active)"
@@ -460,7 +482,7 @@ local function walkToNearestScopeLine(myGen)
 		if not tryExitSeat(initHum) then
 			return false, "Seated; could not exit"
 		end
-		if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not State.LegitWalk then
+		if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not (State.LegitWalk or State.AutoGoBack) then
 			return false, "Walk cancelled"
 		end
 		_, initHum, initHrp = getCharacterParts()
@@ -478,7 +500,9 @@ local function walkToNearestScopeLine(myGen)
 	if targetPos == nil then
 		return false, lineErr
 	end
-	local arriveRadius = clampNumber(State.ArriveRadius, 2, 12, Defaults.ArriveRadius)
+	local herd = loadSharedModule("Herd")
+	local maxArrive = (herd ~= nil and isFiniteNumber(herd.ShotReach)) and math.max(2, herd.ShotReach - 1) or Defaults.ArriveRadius
+	local arriveRadius = math.min(clampNumber(State.ArriveRadius, 2, 12, Defaults.ArriveRadius), maxArrive)
 	if initDist <= arriveRadius then
 		return true, "At ScopeZone"
 	end
@@ -503,6 +527,10 @@ local function walkToNearestScopeLine(myGen)
 			stopWalkNow()
 			return false, "Blocked (AfkTraining active)"
 		end
+		if LocalPlayer:GetAttribute("TypingHunt") then
+			stopWalkNow()
+			return false, "Paused (TypeHunt active)"
+		end
 		local cutsceneQuiet = LocalPlayer:GetAttribute("CutsceneQuiet")
 		if cutsceneQuiet == true or cutsceneQuiet == "intro" then
 			stopWalkNow()
@@ -513,7 +541,7 @@ local function walkToNearestScopeLine(myGen)
 			return false, "Paused (WorldEvent active)"
 		end
 		task.wait(0.25)
-		if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not State.LegitWalk then
+		if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not (State.LegitWalk or State.AutoGoBack) then
 			stopWalkNow()
 			return false, "Walk cancelled"
 		end
@@ -527,7 +555,7 @@ local function walkToNearestScopeLine(myGen)
 				stopWalkNow()
 				return false, "Seated; walk stopped"
 			end
-			if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not State.LegitWalk then
+			if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not (State.LegitWalk or State.AutoGoBack) then
 				stopWalkNow()
 				return false, "Walk cancelled"
 			end
@@ -542,7 +570,10 @@ local function walkToNearestScopeLine(myGen)
 			if not resumeOk then
 				warn("HuntHub seat resume MoveTo failed: " .. tostring(resumeErr))
 			end
-			lastMoveIssueAt = os.clock()
+			local seatNow = os.clock()
+			lastCheckAt = seatNow
+			lastCheckPos = hrp.Position
+			lastMoveIssueAt = seatNow
 		end
 		if isOverScopeZone(hrp.Position) then
 			stopWalkNow()
@@ -589,7 +620,7 @@ local function walkToNearestScopeLine(myGen)
 					warn("HuntHub stuck recovery failed: " .. tostring(retryErr))
 				end
 				task.wait(0.35)
-				if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not State.LegitWalk then
+				if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not (State.LegitWalk or State.AutoGoBack) then
 					stopWalkNow()
 					return false, "Walk cancelled"
 				end
@@ -686,9 +717,16 @@ local function refreshLimitSummary()
 	if scopeReach ~= nil and type(scopeReach.zoomOf) == "function" then
 		local zOk, zoomVal = pcall(scopeReach.zoomOf, LocalPlayer)
 		if zOk and isFiniteNumber(zoomVal) then
-			table.insert(parts, string.format("Zoom=%.2f", zoomVal))
+			local zoomCap = ReplicatedStorage:GetAttribute("ZoomCap")
+			local effectiveZoom = zoomVal
+			local capped = false
+			if isFiniteNumber(zoomCap) and zoomCap < effectiveZoom then
+				effectiveZoom = zoomCap
+				capped = true
+			end
+			table.insert(parts, string.format(capped and "Zoom=%.2f (cap)" or "Zoom=%.2f", effectiveZoom))
 			if type(scopeReach.edge) == "function" then
-				local eOk, edgeVal = pcall(scopeReach.edge, zoomVal)
+				local eOk, edgeVal = pcall(scopeReach.edge, effectiveZoom)
 				if eOk and isFiniteNumber(edgeVal) then
 					table.insert(parts, string.format("Edge=%.0f", edgeVal))
 				end
@@ -796,6 +834,373 @@ local function pruneIdMap(map, now)
 	end
 end
 
+local function resolveTierFromLabel(rawText)
+	if type(rawText) ~= "string" or rawText == "" then
+		return nil
+	end
+	local cleaned = string.gsub(rawText, "<[^>]->", "")
+	cleaned = string.match(cleaned, "^%s*(.-)%s*$")
+	if cleaned == nil or cleaned == "" then
+		return nil
+	end
+	local eggs = loadSharedModule("Eggs")
+	if eggs == nil or type(eggs.TierRank) ~= "table" then
+		return nil
+	end
+	if eggs.TierRank[cleaned] ~= nil then
+		return cleaned
+	end
+	local lowerCleaned = string.lower(cleaned)
+	if type(eggs.TierShown) == "table" then
+		for tierKey, shownText in pairs(eggs.TierShown) do
+			if type(shownText) == "string" and string.lower(shownText) == lowerCleaned and eggs.TierRank[tierKey] ~= nil then
+				return tierKey
+			end
+		end
+	end
+	for tierKey in pairs(eggs.TierRank) do
+		if type(tierKey) == "string" and string.lower(tierKey) == lowerCleaned then
+			return tierKey
+		end
+	end
+	return nil
+end
+
+local function isGuiChainVisible(inst, stopAt)
+	local cur = inst
+	while cur ~= nil and cur ~= stopAt do
+		if cur:IsA("GuiObject") and not cur.Visible then
+			return false
+		end
+		cur = cur.Parent
+	end
+	return cur == stopAt
+end
+
+local function getTypeHuntRefs()
+	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if playerGui == nil then
+		return nil, nil, nil
+	end
+	local gui = playerGui:FindFirstChild("TypeHunt")
+	if gui == nil or not gui:IsA("ScreenGui") or not gui.Enabled then
+		return nil, nil, nil
+	end
+	local lens = gui:FindFirstChild("Lens")
+	local box = gui:FindFirstChildOfClass("TextBox")
+	if lens == nil or not lens:IsA("GuiObject") or box == nil or not box:IsA("TextBox") then
+		return gui, nil, nil
+	end
+	return gui, lens, box
+end
+
+local function findBestLensWord(lens)
+	local eggs = loadSharedModule("Eggs")
+	local tierRankTable = (eggs ~= nil and type(eggs.TierRank) == "table") and eggs.TierRank or nil
+	local minRank = 0
+	if State.MinTier ~= "Any" then
+		if tierRankTable == nil then
+			return nil, nil, "Shared.Eggs.TierRank missing"
+		end
+		minRank = tierRankTable[State.MinTier]
+		if not isFiniteNumber(minRank) then
+			return nil, nil, "Invalid MinTier"
+		end
+	end
+	local bestWord = nil
+	local bestTier = nil
+	local bestRank = -1
+	local bestIsCurrent = false
+	local bestLen = math.huge
+	local now = os.clock()
+	for _, inst in ipairs(lens:GetDescendants()) do
+		if not inst:IsA("TextLabel") or inst.Name ~= "word" then
+			continue
+		end
+		if not isGuiChainVisible(inst, lens) then
+			continue
+		end
+		local raw = inst.Text
+		if type(raw) ~= "string" or raw == "" then
+			continue
+		end
+		local stripped = string.gsub(raw, "<[^>]->", "")
+		if string.find(stripped, "\240\159\148\146", 1, true) ~= nil then
+			continue
+		end
+		local word = string.gsub(string.upper(stripped), "[^A-Z]", "")
+		local len = #word
+		if len < 3 or len > 15 then
+			continue
+		end
+		local skipUntil = Runtime.TypeSkipWords[word]
+		if skipUntil ~= nil and now < skipUntil then
+			continue
+		end
+		local parent = inst.Parent
+		local isCurrent = parent ~= nil and parent:IsA("GuiObject") and parent.ZIndex >= 5
+		local tier = nil
+		local rank = 0
+		if parent ~= nil then
+			local rarityLbl = parent:FindFirstChild("rarity")
+			if rarityLbl ~= nil and rarityLbl:IsA("TextLabel") then
+				tier = resolveTierFromLabel(rarityLbl.Text)
+				if tier ~= nil and tierRankTable ~= nil and isFiniteNumber(tierRankTable[tier]) then
+					rank = tierRankTable[tier]
+				end
+			end
+		end
+		if State.MinTier ~= "Any" and (tier == nil or rank < minRank) then
+			continue
+		end
+		local better = false
+		if bestWord == nil then
+			better = true
+		elseif rank > bestRank then
+			better = true
+		elseif rank == bestRank then
+			if isCurrent and not bestIsCurrent then
+				better = true
+			elseif isCurrent == bestIsCurrent and len < bestLen then
+				better = true
+			end
+		end
+		if better then
+			bestWord = word
+			bestTier = tier
+			bestRank = rank
+			bestIsCurrent = isCurrent
+			bestLen = len
+		end
+	end
+	if bestWord == nil then
+		return nil, nil, "No unlocked word"
+	end
+	return bestWord, bestTier, nil
+end
+
+local function submitWordToTypeHunt(myGen, gui, lens, box, word)
+	if box.Text ~= "" then
+		local clrOk, clrErr = pcall(function()
+			box.Text = ""
+		end)
+		if not clrOk then
+			warn("HuntHub TextBox clear failed: " .. tostring(clrErr))
+			return false, "clear failed"
+		end
+		task.wait(0.05)
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+			return false, "cancelled"
+		end
+		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil or not lens.Visible then
+			return false, "session closed"
+		end
+	end
+	local setOk, setErr = pcall(function()
+		box.Text = word
+	end)
+	if not setOk then
+		warn("HuntHub TextBox set failed: " .. tostring(setErr))
+		return false, "set failed"
+	end
+	if LocalPlayer:GetAttribute("AutoEnter") == true then
+		task.wait(0.12)
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+			return false, "cancelled"
+		end
+		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
+			return false, "session closed"
+		end
+		if not lens.Visible then
+			return true, "autoenter"
+		end
+	else
+		task.wait(0.05)
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+			return false, "cancelled"
+		end
+		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
+			return false, "session closed"
+		end
+		if not lens.Visible then
+			return true, "accepted"
+		end
+	end
+	if box.Text ~= word then
+		return false, "rejected"
+	end
+	if not box:IsFocused() then
+		local focOk, focErr = pcall(function()
+			box:CaptureFocus()
+		end)
+		if not focOk then
+			warn("HuntHub CaptureFocus failed: " .. tostring(focErr))
+		end
+		task.wait(0.04)
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+			return false, "cancelled"
+		end
+		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
+			return false, "session closed"
+		end
+		if not lens.Visible then
+			return true, "accepted"
+		end
+	end
+	local relOk, relErr = pcall(function()
+		box:ReleaseFocus(true)
+	end)
+	if not relOk then
+		warn("HuntHub ReleaseFocus failed: " .. tostring(relErr))
+	end
+	task.wait(0.15)
+	if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+		return false, "cancelled"
+	end
+	if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
+		return false, "session closed"
+	end
+	if not lens.Visible then
+		return true, "submitted"
+	end
+	if box.Text == word and type(firesignal) == "function" then
+		local sigOk, sigErr = pcall(firesignal, box.FocusLost, true)
+		if not sigOk then
+			warn("HuntHub FocusLost firesignal failed: " .. tostring(sigErr))
+		end
+		task.wait(0.15)
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+			return false, "cancelled"
+		end
+		if gui.Parent == nil or not gui.Enabled or lens.Parent == nil then
+			return false, "session closed"
+		end
+		if not lens.Visible then
+			return true, "firesignal"
+		end
+	end
+	return false, "unaccepted"
+end
+
+local function triggerLeaveTypeHunt(gui)
+	if gui == nil or gui.Parent == nil then
+		return false, "TypeHunt GUI missing"
+	end
+	local leaveBtn = nil
+	for _, child in ipairs(gui:GetChildren()) do
+		if child:IsA("GuiButton") then
+			local lbl = child:FindFirstChildWhichIsA("TextLabel", true)
+			if lbl ~= nil and lbl.Text == "LEAVE" then
+				leaveBtn = child
+				break
+			end
+		end
+	end
+	if leaveBtn == nil then
+		return false, "LEAVE button missing"
+	end
+	if type(firesignal) == "function" then
+		local ok, err = pcall(firesignal, leaveBtn.Activated)
+		if ok then
+			return true, "Triggered LEAVE"
+		end
+		warn("HuntHub LEAVE firesignal failed: " .. tostring(err))
+		return false, "LEAVE firesignal error"
+	end
+	return false, "firesignal unavailable; tap LEAVE"
+end
+
+local function startAutoTypeLoop()
+	Runtime.TypeGen = Runtime.TypeGen + 1
+	local myGen = Runtime.TypeGen
+	Runtime.TypeStuckSince = 0
+	cancelThread(Runtime.TypeTask)
+	Runtime.TypeTask = nil
+	if not State.AutoType or Runtime.Unloaded then
+		setTypeStatus("Off")
+		return
+	end
+	Runtime.TypeTask = task.spawn(function()
+		while not Runtime.Unloaded and myGen == Runtime.TypeGen and State.AutoType do
+			local now = os.clock()
+			pruneIdMap(Runtime.TypeSkipWords, now)
+			if LocalPlayer:GetAttribute("AfkTraining") == true then
+				Runtime.TypeStuckSince = 0
+				setTypeStatus("Blocked (AfkTraining active)")
+				task.wait(0.5)
+			elseif not LocalPlayer:GetAttribute("TypingHunt") then
+				Runtime.TypeStuckSince = 0
+				setTypeStatus("Waiting for TypeHunt")
+				task.wait(0.4)
+			else
+				local gui, lens, box = getTypeHuntRefs()
+				if gui == nil then
+					Runtime.TypeStuckSince = 0
+					setTypeStatus("TypeHunt GUI loading/closing")
+					task.wait(0.3)
+				elseif lens == nil or box == nil then
+					Runtime.TypeStuckSince = 0
+					setTypeStatus("Lens/TextBox missing")
+					task.wait(0.4)
+				elseif State.PauseWorldEvent and isWorldEventActive() then
+					Runtime.TypeStuckSince = 0
+					if State.AutoGoBack then
+						local left, leaveMsg = triggerLeaveTypeHunt(gui)
+						setTypeStatus(left and "WorldEvent -> Left TypeHunt" or ("WorldEvent | " .. leaveMsg))
+						task.wait(1)
+					else
+						setTypeStatus("Paused (WorldEvent active)")
+						task.wait(0.5)
+					end
+				elseif not lens.Visible then
+					if Runtime.TypeStuckSince == 0 then
+						Runtime.TypeStuckSince = now
+					end
+					local held = now - Runtime.TypeStuckSince
+					if State.AutoGoBack and held >= 10 then
+						local left, leaveMsg = triggerLeaveTypeHunt(gui)
+						setTypeStatus(left and "Stuck hold -> Left TypeHunt" or ("Stuck | " .. leaveMsg))
+						Runtime.TypeStuckSince = 0
+						task.wait(1)
+					else
+						setTypeStatus(string.format("Animating/holding (%.1fs) | Sent: %d", held, Runtime.TypeSubmitCount))
+						task.wait(0.2)
+					end
+				else
+					Runtime.TypeStuckSince = 0
+					local word, tierText, pickErr = findBestLensWord(lens)
+					if word == nil then
+						setTypeStatus(string.format("%s | Sent: %d", tostring(pickErr), Runtime.TypeSubmitCount))
+						task.wait(0.25)
+					else
+						local suffix = tierText ~= nil and (" [" .. tierText .. "]") or ""
+						setTypeStatus(string.format("Typing %s%s | Sent: %d", word, suffix, Runtime.TypeSubmitCount))
+						local accepted, subMsg = submitWordToTypeHunt(myGen, gui, lens, box, word)
+						if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not State.AutoType then
+							break
+						end
+						if accepted then
+							Runtime.TypeSubmitCount = Runtime.TypeSubmitCount + 1
+							setTypeStatus(string.format("Submitted %s | Sent: %d", word, Runtime.TypeSubmitCount))
+							local waitSec = math.max(0.05, clampNumber(State.AutoTypeDelay, 0, 1, Defaults.AutoTypeDelay))
+							task.wait(waitSec)
+						else
+							if subMsg ~= "cancelled" then
+								Runtime.TypeSkipWords[word] = os.clock() + 1.5
+								setTypeStatus(string.format("Skipped %s (%s) | Sent: %d", word, tostring(subMsg), Runtime.TypeSubmitCount))
+								task.wait(0.25)
+							end
+						end
+					end
+				end
+			end
+		end
+		if myGen == Runtime.TypeGen then
+			Runtime.TypeTask = nil
+		end
+	end)
+end
+
 local function matchesTargetFilter(eggs, herd, animalName)
 	if State.TargetFilter ~= "All Animals" then
 		if herd == nil or type(herd.isRare) ~= "function" then
@@ -874,23 +1279,23 @@ local function findBestTarget()
 			continue
 		end
 		local pos = pivot.Position
-		if not (isFiniteNumber(pos.X) and isFiniteNumber(pos.Y) and isFiniteNumber(pos.Z)) then
+		local hitPos = pos
+		local hitbox = child:FindFirstChild("Hitbox")
+		if hitbox ~= nil and hitbox:IsA("BasePart") then
+			local hp = hitbox.Position
+			if isFiniteNumber(hp.X) and isFiniteNumber(hp.Y) and isFiniteNumber(hp.Z) then
+				hitPos = hp
+			end
+		end
+		if not (isFiniteNumber(hitPos.X) and isFiniteNumber(hitPos.Y) and isFiniteNumber(hitPos.Z)) then
 			continue
 		end
-		local shootOk, canShoot = pcall(scopeReach.canShoot, LocalPlayer, pos.Z)
+		local shootOk, canShoot = pcall(scopeReach.canShoot, LocalPlayer, hitPos.Z)
 		if not shootOk or canShoot ~= true then
 			continue
 		end
-		local score = origin ~= nil and xzDistance(origin, pos) or math.abs(pos.Z)
+		local score = origin ~= nil and xzDistance(origin, hitPos) or math.abs(hitPos.Z)
 		if score < bestScore then
-			local hitPos = pos
-			local hitbox = child:FindFirstChild("Hitbox")
-			if hitbox ~= nil and hitbox:IsA("BasePart") then
-				local hp = hitbox.Position
-				if isFiniteNumber(hp.X) and isFiniteNumber(hp.Y) and isFiniteNumber(hp.Z) then
-					hitPos = hp
-				end
-			end
 			bestModel = child
 			bestId = herdId
 			bestPos = hitPos
@@ -911,8 +1316,17 @@ local function fireAtTarget()
 		setStatus("Blocked (AfkTraining active)")
 		return 0.5
 	end
+	if LocalPlayer:GetAttribute("TypingHunt") then
+		setStatus("Paused (TypeHunt active)")
+		return 0.5
+	end
 	if State.PauseWorldEvent and isWorldEventActive() then
 		setStatus("Paused (WorldEvent active)")
+		return 0.5
+	end
+	local _, _, hrp = getCharacterParts()
+	if hrp == nil then
+		setStatus("Character not ready")
 		return 0.5
 	end
 	local now = os.clock()
@@ -1017,10 +1431,41 @@ local function startAutoHuntLoop()
 				stopWalkNow()
 				setStatus("Blocked (AfkTraining active)")
 				waitInterruptible(myGen, 1)
+			elseif LocalPlayer:GetAttribute("TypingHunt") then
+				stopWalkNow()
+				if State.HuntMode == "TypeHunt (Normal)" then
+					setStatus(State.AutoType and "In TypeHunt (Auto Type active)" or "In TypeHunt (enable Auto Type)")
+				else
+					setStatus("Paused (TypeHunt active)")
+				end
+				waitInterruptible(myGen, 1)
 			elseif State.PauseWorldEvent and isWorldEventActive() then
 				stopWalkNow()
 				setStatus("Paused (WorldEvent active)")
 				waitInterruptible(myGen, 1)
+			elseif State.HuntMode == "TypeHunt (Normal)" then
+				if State.LegitWalk or State.AutoGoBack then
+					local arrived, walkMsg = walkToNearestScopeLine(myGen)
+					if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt then
+						break
+					end
+					if arrived then
+						setStatus("At ScopeZone | Enter TypeHunt (caller missing)")
+						waitInterruptible(myGen, 0.5)
+					else
+						setStatus(walkMsg)
+						if walkMsg == "Walk cancelled" then
+							waitInterruptible(myGen, 0.1)
+						elseif walkMsg == "Paused (WorldEvent active)" or walkMsg == "Blocked (AfkTraining active)" or walkMsg == "Paused (TypeHunt active)" then
+							waitInterruptible(myGen, 1)
+						else
+							waitInterruptible(myGen, 3)
+						end
+					end
+				else
+					setStatus("Enter TypeHunt (Legit Walk/Go Back off)")
+					waitInterruptible(myGen, 1)
+				end
 			else
 				if missingRemote ~= nil or Runtime.Remotes.HerdShoot == nil or Runtime.Remotes.HerdShoot.Parent == nil then
 					missingRemote = ensureHuntRemotes()
@@ -1034,7 +1479,7 @@ local function startAutoHuntLoop()
 				if missingRemote ~= nil then
 					setStatus("Missing " .. missingRemote)
 					waitInterruptible(myGen, 1)
-				elseif State.LegitWalk then
+				elseif State.LegitWalk or State.AutoGoBack then
 					local arrived, walkMsg = walkToNearestScopeLine(myGen)
 					if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt then
 						break
@@ -1050,7 +1495,7 @@ local function startAutoHuntLoop()
 						setStatus(walkMsg)
 						if walkMsg == "Walk cancelled" then
 							waitInterruptible(myGen, 0.1)
-						elseif walkMsg == "Paused (WorldEvent active)" or walkMsg == "Blocked (AfkTraining active)" then
+						elseif walkMsg == "Paused (WorldEvent active)" or walkMsg == "Blocked (AfkTraining active)" or walkMsg == "Paused (TypeHunt active)" then
 							waitInterruptible(myGen, 1)
 						else
 							waitInterruptible(myGen, 3)
@@ -1156,10 +1601,15 @@ local function resetAllDefaults()
 	end
 	table.clear(Runtime.PendingIds)
 	table.clear(Runtime.SkipIds)
+	table.clear(Runtime.TypeSkipWords)
+	Runtime.TypeStuckSince = 0
 	Runtime.NextShotAt = 0
 	local el = Runtime.Elements
 	safeSetElement(el.HuntMode, { Defaults.HuntMode })
 	safeSetElement(el.AutoHunt, Defaults.AutoHunt)
+	safeSetElement(el.AutoType, Defaults.AutoType)
+	safeSetElement(el.AutoTypeDelay, Defaults.AutoTypeDelay)
+	safeSetElement(el.AutoGoBack, Defaults.AutoGoBack)
 	safeSetElement(el.SkipCutscene, Defaults.SkipCutscene)
 	safeSetElement(el.LuckySwitch, Defaults.LuckySwitch)
 	safeSetElement(el.PauseWorldEvent, Defaults.PauseWorldEvent)
@@ -1178,6 +1628,7 @@ local function resetAllDefaults()
 	end
 	setAntiAfk(Defaults.AntiAfk)
 	startAutoHuntLoop()
+	startAutoTypeLoop()
 	startEquipBestLoop()
 	local diskResult = clearSavedConfigFile()
 	local msg = "Reset to defaults (memory only)"
@@ -1221,18 +1672,23 @@ local function cleanup()
 	end
 	Runtime.Unloaded = true
 	Runtime.HuntGen = Runtime.HuntGen + 1
+	Runtime.TypeGen = Runtime.TypeGen + 1
 	Runtime.PetGen = Runtime.PetGen + 1
 	Runtime.ResetGen = Runtime.ResetGen + 1
 	Runtime.ResetArmedUntil = 0
 	Runtime.Resetting = false
+	Runtime.TypeStuckSince = 0
 	stopWalkNow()
 	cancelThread(Runtime.HuntTask)
+	cancelThread(Runtime.TypeTask)
 	cancelThread(Runtime.PetTask)
 	Runtime.HuntTask = nil
+	Runtime.TypeTask = nil
 	Runtime.PetTask = nil
 	Runtime.ListenersBound = false
 	table.clear(Runtime.PendingIds)
 	table.clear(Runtime.SkipIds)
+	table.clear(Runtime.TypeSkipWords)
 	table.clear(Runtime.Remotes)
 	table.clear(Runtime.SharedCache)
 	table.clear(Runtime.SharedFailAt)
@@ -1459,6 +1915,52 @@ Runtime.Elements.WalkTimeout = HuntTab:CreateSlider({
 	end,
 })
 
+HuntTab:CreateSection("TypeHunt Loop")
+Runtime.Elements.TypeStatusLabel = HuntTab:CreateLabel("Type: Off")
+
+Runtime.Elements.AutoType = HuntTab:CreateToggle({
+	Name = "Auto Type",
+	CurrentValue = State.AutoType,
+	Flag = "AutoType",
+	Callback = function(value)
+		if Runtime.Resetting then
+			return
+		end
+		State.AutoType = value == true
+		startAutoTypeLoop()
+	end,
+})
+
+Runtime.Elements.AutoTypeDelay = HuntTab:CreateSlider({
+	Name = "Type Loop Delay",
+	Range = { 0, 1 },
+	Increment = 0.05,
+	Suffix = "s",
+	CurrentValue = State.AutoTypeDelay,
+	Flag = "AutoTypeDelay",
+	Callback = function(value)
+		if Runtime.Resetting then
+			return
+		end
+		State.AutoTypeDelay = clampNumber(value, 0, 1, Defaults.AutoTypeDelay)
+	end,
+})
+
+Runtime.Elements.AutoGoBack = HuntTab:CreateToggle({
+	Name = "Auto Go Back",
+	CurrentValue = State.AutoGoBack,
+	Flag = "AutoGoBack",
+	Callback = function(value)
+		if Runtime.Resetting then
+			return
+		end
+		State.AutoGoBack = value == true
+		if not State.AutoGoBack then
+			Runtime.TypeStuckSince = 0
+		end
+	end,
+})
+
 PetsTab:CreateSection("Auto Equip Best")
 Runtime.Elements.PetStatusLabel = PetsTab:CreateLabel("Pets: Off")
 
@@ -1532,6 +2034,13 @@ local weConn = ReplicatedStorage:GetAttributeChangedSignal(getWorldEventAttrName
 	end
 end)
 table.insert(Runtime.Connections, weConn)
+
+local zoomCapConn = ReplicatedStorage:GetAttributeChangedSignal("ZoomCap"):Connect(function()
+	if not Runtime.Unloaded then
+		refreshLimitSummary()
+	end
+end)
+table.insert(Runtime.Connections, zoomCapConn)
 
 for _, attrName in ipairs({ "ScopeZoom", "FarmLevel", "PassPen" }) do
 	local attrConn = LocalPlayer:GetAttributeChangedSignal(attrName):Connect(function()
