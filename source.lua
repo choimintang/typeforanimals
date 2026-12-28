@@ -335,7 +335,7 @@ local function loadShotCutsceneModule()
 end
 
 local function trySkipCutscene()
-	if Runtime.Unloaded or not State.SkipCutscene then
+	if Runtime.Unloaded then
 		return false
 	end
 	local now = os.clock()
@@ -1051,10 +1051,16 @@ local function findBestLensWord(lens)
 		if State.MinTier ~= "Any" and (tier == nil or rank < minRank) then
 			continue
 		end
-		local function trySkipCutscene()
-	if Runtime.Unloaded then
-		return false
-	end
+		local better = false
+		if bestWord == nil then
+			better = true
+		elseif isCurrent and not bestIsCurrent then
+			better = true
+		elseif isCurrent == bestIsCurrent and rank > bestRank then
+			better = true
+		elseif isCurrent == bestIsCurrent and rank == bestRank and len < bestLen then
+			better = true
+		end
 		if better then
 			bestWord = word
 			bestTier = tier
