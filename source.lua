@@ -560,9 +560,6 @@ local function walkToNearestScopeLine(myGen)
 			return false, "Character lost"
 		end
 	end
-	if isOverScopeZone(initHrp.Position) then
-		return true, "At ScopeZone"
-	end
 	if initHrp.Anchored then
 		return false, "Character anchored"
 	end
@@ -612,7 +609,7 @@ local function walkToNearestScopeLine(myGen)
 			return false, "Paused (WorldEvent active)"
 		end
 		task.wait(0.25)
-		if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt or not (State.LegitWalk or State.AutoGoBack) then
+		if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt then
 			stopWalkNow()
 			return false, "Walk cancelled"
 		end
@@ -645,10 +642,6 @@ local function walkToNearestScopeLine(myGen)
 			lastCheckAt = seatNow
 			lastCheckPos = hrp.Position
 			lastMoveIssueAt = seatNow
-		end
-		if isOverScopeZone(hrp.Position) then
-			stopWalkNow()
-			return true, "At ScopeZone"
 		end
 		if hrp.Anchored then
 			stopWalkNow()
@@ -1058,18 +1051,10 @@ local function findBestLensWord(lens)
 		if State.MinTier ~= "Any" and (tier == nil or rank < minRank) then
 			continue
 		end
-		local better = false
-		if bestWord == nil then
-			better = true
-		elseif rank > bestRank then
-			better = true
-		elseif rank == bestRank then
-			if isCurrent and not bestIsCurrent then
-				better = true
-			elseif isCurrent == bestIsCurrent and len > bestLen then
-				better = true
-			end
-		end
+		local function trySkipCutscene()
+	if Runtime.Unloaded then
+		return false
+	end
 		if better then
 			bestWord = word
 			bestTier = tier
@@ -1573,27 +1558,22 @@ local function startAutoHuntLoop()
 				setStatus("Paused (WorldEvent active)")
 				waitInterruptible(myGen, 1)
 			elseif State.HuntMode == "TypeHunt (Normal)" then
-				if State.LegitWalk or State.AutoGoBack then
-					local arrived, walkMsg = walkToNearestScopeLine(myGen)
-					if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt then
-						break
-					end
-					if arrived then
-						setStatus("At ScopeZone | Enter TypeHunt (caller missing)")
-						waitInterruptible(myGen, 0.5)
-					else
-						setStatus(walkMsg)
-						if walkMsg == "Walk cancelled" then
-							waitInterruptible(myGen, 0.1)
-						elseif walkMsg == "Paused (WorldEvent active)" or walkMsg == "Blocked (AfkTraining active)" or walkMsg == "Paused (TypeHunt active)" then
-							waitInterruptible(myGen, 1)
-						else
-							waitInterruptible(myGen, 3)
-						end
-					end
+				local arrived, walkMsg = walkToNearestScopeLine(myGen)
+				if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt then
+					break
+				end
+				if arrived then
+					setStatus("At ScopeZone | Enter TypeHunt")
+					waitInterruptible(myGen, 0.5)
 				else
-					setStatus("Enter TypeHunt (Legit Walk/Go Back off)")
-					waitInterruptible(myGen, 1)
+					setStatus(walkMsg)
+					if walkMsg == "Walk cancelled" then
+						waitInterruptible(myGen, 0.1)
+					elseif walkMsg == "Paused (WorldEvent active)" or walkMsg == "Blocked (AfkTraining active)" or walkMsg == "Paused (TypeHunt active)" then
+						waitInterruptible(myGen, 1)
+					else
+						waitInterruptible(myGen, 3)
+					end
 				end
 			else
 				if missingRemote ~= nil or Runtime.Remotes.HerdShoot == nil or Runtime.Remotes.HerdShoot.Parent == nil then
@@ -1608,7 +1588,7 @@ local function startAutoHuntLoop()
 				if missingRemote ~= nil then
 					setStatus("Missing " .. missingRemote)
 					waitInterruptible(myGen, 1)
-				elseif State.LegitWalk or State.AutoGoBack then
+				else
 					local arrived, walkMsg = walkToNearestScopeLine(myGen)
 					if Runtime.Unloaded or myGen ~= Runtime.HuntGen or not State.AutoHunt then
 						break
@@ -1629,13 +1609,6 @@ local function startAutoHuntLoop()
 						else
 							waitInterruptible(myGen, 3)
 						end
-					end
-				else
-					if #missing > 0 then
-						setStatus("Missing " .. missing[1])
-						waitInterruptible(myGen, 1)
-					else
-						waitInterruptible(myGen, fireAtTarget())
 					end
 				end
 			end
@@ -2177,7 +2150,7 @@ end)
 table.insert(Runtime.Connections, zoomCapConn)
 
 local quietConn = LocalPlayer:GetAttributeChangedSignal("CutsceneQuiet"):Connect(function()
-	if not Runtime.Unloaded and State.SkipCutscene then
+	if not Runtime.Unloaded then
 		task.spawn(trySkipCutscene)
 	end
 end)
