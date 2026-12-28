@@ -995,8 +995,16 @@ local function findBestLensWord(lens)
 	local bestIsCurrent = false
 	local bestLen = math.huge
 	local now = os.clock()
+	local ignoreWords = {
+		LIVE = true,
+		CONNECTED = true,
+		TYPE = true,
+		LEAVE = true,
+		ENTER = true,
+		SEARCHING = true,
+	}
 	for _, inst in ipairs(lens:GetDescendants()) do
-		if not inst:IsA("TextLabel") or inst.Name ~= "word" then
+		if not inst:IsA("TextLabel") then
 			continue
 		end
 		if not isGuiChainVisible(inst, lens) then
@@ -1007,10 +1015,20 @@ local function findBestLensWord(lens)
 			continue
 		end
 		local stripped = string.gsub(raw, "<[^>]->", "")
-		if string.find(stripped, "\240\159\148\146", 1, true) ~= nil then
+		stripped = string.match(stripped, "^%s*(.-)%s*$") or ""
+		if stripped == "" or string.find(stripped, "\240\159\148\146", 1, true) ~= nil then
 			continue
 		end
-		local word = string.gsub(string.upper(stripped), "[^A-Z]", "")
+		if resolveTierFromLabel(stripped) ~= nil then
+			continue
+		end
+		if string.find(stripped, "[^A-Za-z]") ~= nil then
+			continue
+		end
+		local word = string.upper(stripped)
+		if ignoreWords[word] then
+			continue
+		end
 		local len = #word
 		if len < 3 or len > 15 then
 			continue
@@ -1024,11 +1042,16 @@ local function findBestLensWord(lens)
 		local tier = nil
 		local rank = 0
 		if parent ~= nil then
-			local rarityLbl = parent:FindFirstChild("rarity")
-			if rarityLbl ~= nil and rarityLbl:IsA("TextLabel") then
-				tier = resolveTierFromLabel(rarityLbl.Text)
-				if tier ~= nil and tierRankTable ~= nil and isFiniteNumber(tierRankTable[tier]) then
-					rank = tierRankTable[tier]
+			for _, sib in ipairs(parent:GetChildren()) do
+				if sib ~= inst and sib:IsA("TextLabel") then
+					local sibTier = resolveTierFromLabel(sib.Text)
+					if sibTier ~= nil then
+						tier = sibTier
+						if tierRankTable ~= nil and isFiniteNumber(tierRankTable[tier]) then
+							rank = tierRankTable[tier]
+						end
+						break
+					end
 				end
 			end
 		end
