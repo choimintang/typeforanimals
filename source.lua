@@ -2361,9 +2361,6 @@ SettingsTab:CreateButton({
 	end,
 })
 
-SettingsTab:CreateSection("Build Info")
-SettingsTab:CreateLabel("Hunt Hub Rewrite | Hunt + Eggs + Lucky + EquipBest + CutsceneSkip")
-
 local weConn = ReplicatedStorage:GetAttributeChangedSignal(getWorldEventAttrName()):Connect(function()
 	if not Runtime.Unloaded then
 		refreshLimitSummary()
