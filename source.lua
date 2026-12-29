@@ -178,6 +178,7 @@ local State = {
 local Runtime = {
 	Unloaded = false,
 	Resetting = false,
+	UiMuteDepth = 0,
 	MoveToken = 0,
 	Walking = false,
 	CycleTrainActive = false,
@@ -185,13 +186,16 @@ local Runtime = {
 	EventHuntActive = false,
 	ActiveEventName = "",
 	PrevScopeAreaBeforeEvent = "",
-	SyncingScopeUi = false,
 	LastEventCheckAt = 0,
 	LastQuestStatus = "",
-	LastQuestCheckAt = 0,
 	LastSellAt = 0,
 	EventCheckRunning = false,
 	LastMutationText = "",
+	AfkZoneCache = nil,
+	CreaturesStageCache = nil,
+	CreaturesStageNames = nil,
+	VirtualUser = nil,
+	VirtualInputManager = nil,
 	IndexGen = 0,
 	IndexTask = nil,
 	IndexActive = false,
@@ -205,7 +209,6 @@ local Runtime = {
 	IndexMissingPreview = "",
 	IndexCompleteNotified = false,
 	LastIndexStatus = "",
-	LastIndexCheckAt = 0,
 	CycleGen = 0,
 	TrainGen = 0,
 	HuntGen = 0,
@@ -421,6 +424,22 @@ local function rarityTag()
 	return table.concat(parts, " ")
 end
 
+local function withExecIdentity(fn)
+	local prevId = safeGetIdentity()
+	if ExecIdentity ~= nil and prevId ~= ExecIdentity then
+		safeSetIdentity(ExecIdentity)
+	end
+	local ok, result = pcall(fn)
+	if ExecIdentity ~= nil and prevId ~= nil and prevId ~= ExecIdentity then
+		safeSetIdentity(prevId)
+	end
+	return ok, result
+end
+
+local function isUiMuted()
+	return Runtime.Resetting or Runtime.UiMuteDepth > 0
+end
+
 local function safeSetLabel(labelHandle, text, cacheKey)
 	if Runtime.Unloaded or typeof(text) ~= "string" then
 		return
@@ -429,16 +448,9 @@ local function safeSetLabel(labelHandle, text, cacheKey)
 		return
 	end
 	if labelHandle ~= nil and typeof(labelHandle.Set) == "function" then
-		local prevId = safeGetIdentity()
-		if ExecIdentity ~= nil and prevId ~= ExecIdentity then
-			safeSetIdentity(ExecIdentity)
-		end
-		local ok, err = pcall(function()
+		local ok, err = withExecIdentity(function()
 			labelHandle:Set(text)
 		end)
-		if ExecIdentity ~= nil and prevId ~= nil and prevId ~= ExecIdentity then
-			safeSetIdentity(prevId)
-		end
 		if ok then
 			Runtime[cacheKey] = text
 		else
@@ -461,19 +473,31 @@ local function setIndexStatus(text)
 end
 
 local function setMutationSelectedLabel()
-	safeSetLabel(Runtime.Elements.MutationsLabel, "Selected: " .. formatSelectedMutations(), "LastMutationText")
+	safeSetLabel(Runtime.Elements.MutationsLabel, "Active Mutations: " .. formatSelectedMutations(), "LastMutationText")
+end
+
+local function safeSetElement(elem, value)
+	if elem ~= nil and typeof(elem.Set) == "function" then
+		local ok, err = withExecIdentity(function()
+			elem:Set(value)
+		end)
+		if not ok then
+			warn("HuntHub element set failed: " .. tostring(err))
+		end
+	end
+end
+
+local function setElementMuted(elem, value)
+	if elem == nil or typeof(elem.Set) ~= "function" or Runtime.Unloaded then
+		return
+	end
+	Runtime.UiMuteDepth = Runtime.UiMuteDepth + 1
+	safeSetElement(elem, value)
+	Runtime.UiMuteDepth = math.max(0, Runtime.UiMuteDepth - 1)
 end
 
 local function setScopeAreaDropdownUi(choice)
-	local drop = Runtime.Elements.ScopeArea
-	if drop == nil or typeof(drop.Set) ~= "function" or Runtime.Unloaded then
-		return
-	end
-	Runtime.SyncingScopeUi = true
-	pcall(function()
-		drop:Set({ choice })
-	end)
-	Runtime.SyncingScopeUi = false
+	setElementMuted(Runtime.Elements.ScopeArea, { choice })
 end
 
 local function formatShortNumber(n)
@@ -527,29 +551,11 @@ local function composeStatusText()
 	return "Idle"
 end
 
-local function safeSetElement(elem, value)
-	if elem ~= nil and typeof(elem.Set) == "function" then
-		local prevId = safeGetIdentity()
-		if ExecIdentity ~= nil and prevId ~= ExecIdentity then
-			safeSetIdentity(ExecIdentity)
-		end
-		local ok, err = pcall(function()
-			elem:Set(value)
-		end)
-		if ExecIdentity ~= nil and prevId ~= nil and prevId ~= ExecIdentity then
-			safeSetIdentity(prevId)
-		end
-		if not ok then
-			warn("HuntHub element set failed: " .. tostring(err))
-		end
-	end
-end
-
 local function notifyUser(title, content, duration)
 	if Runtime.Unloaded or Runtime.Rayfield == nil or typeof(Runtime.Rayfield.Notify) ~= "function" then
 		return
 	end
-	local ok, err = pcall(function()
+	local ok, err = withExecIdentity(function()
 		Runtime.Rayfield:Notify({
 			Title = title,
 			Content = content,
@@ -586,26 +592,13 @@ local function startStatusRenderer()
 	Runtime.StatusTask = task.spawn(function()
 		while not Runtime.Unloaded and myGen == Runtime.StatusGen do
 			local now = os.clock()
-			if State.AutoHuntEvent and now - Runtime.LastEventCheckAt >= 1.5 and typeof(syncEventHuntState) == "function" then
+			if State.AutoHuntEvent and now - Runtime.LastEventCheckAt >= 2.0 and typeof(syncEventHuntState) == "function" then
 				Runtime.LastEventCheckAt = now
 				task.spawn(syncEventHuntState)
 			end
-			if now - Runtime.LastIndexCheckAt >= 2.0 and typeof(refreshIndexPlan) == "function" then
-				Runtime.LastIndexCheckAt = now
-				task.spawn(function()
-					local ok, err = pcall(refreshIndexPlan, State.AutoCompleteIndex)
-					if not ok then
-						setIndexStatus("Err: " .. string.sub(tostring(err), 1, 40))
-					end
-				end)
-			end
-			if now - Runtime.LastQuestCheckAt >= 2.0 and typeof(updateQuestStatusLabel) == "function" then
-				Runtime.LastQuestCheckAt = now
-				pcall(updateQuestStatusLabel)
-			end
 			local composed = "Status: " .. composeStatusText()
 			safeSetLabel(Runtime.Elements.StatusLabel, composed, "LastRenderedStatus")
-			task.wait(0.3)
+			task.wait(0.35)
 		end
 		if myGen == Runtime.StatusGen then
 			Runtime.StatusTask = nil
@@ -960,10 +953,18 @@ local function xzDistance(a, b)
 	return math.sqrt(dx * dx + dz * dz)
 end
 
-local function getOwnedAfkStation()
+local function getOwnAfkZoneGeometry()
+	local cached = Runtime.AfkZoneCache
+	if cached ~= nil and cached.station ~= nil and cached.station.Parent ~= nil then
+		local curLvl = cached.station:GetAttribute("Level")
+		if curLvl == cached.level then
+			return cached.station, cached.zonePos, cached.zoneRadius, cached.originCF, curLvl
+		end
+	end
 	local stations = workspace:FindFirstChild("AfkStations")
 	if stations == nil then
-		return nil, nil, nil
+		Runtime.AfkZoneCache = nil
+		return nil, nil, 6, nil, nil
 	end
 	local byName = stations:FindFirstChild(tostring(LocalPlayer.UserId))
 	local found = nil
@@ -978,24 +979,41 @@ local function getOwnedAfkStation()
 		end
 	end
 	if found == nil then
-		return nil, nil, nil
+		Runtime.AfkZoneCache = nil
+		return nil, nil, 6, nil, nil
 	end
 	local level = found:GetAttribute("Level")
+	local origin = found:GetAttribute("Origin")
+	local originCF = (typeof(origin) == "CFrame") and origin or nil
 	local zonePos = nil
+	local zoneRadius = 6
 	local zone = found:FindFirstChild("Zone")
 	if zone ~= nil then
+		local parts = {}
 		local sum = Vector3.new(0, 0, 0)
-		local count = 0
 		for _, desc in ipairs(zone:GetDescendants()) do
 			if desc:IsA("BasePart") then
+				table.insert(parts, desc)
 				sum = sum + desc.Position
-				count = count + 1
 			end
 		end
-		if count > 0 then
-			zonePos = sum / count
+		if #parts > 0 then
+			zonePos = sum / #parts
+			local maxR = 0
+			for _, part in ipairs(parts) do
+				local dx = part.Position.X - zonePos.X
+				local dz = part.Position.Z - zonePos.Z
+				local r = math.sqrt(dx * dx + dz * dz) + math.max(part.Size.X, part.Size.Z) * 0.5
+				if r > maxR then
+					maxR = r
+				end
+			end
+			if maxR > 0 then
+				zoneRadius = math.clamp(maxR, 5, 16)
+			end
 		elseif zone:IsA("BasePart") then
 			zonePos = zone.Position
+			zoneRadius = math.clamp(math.max(zone.Size.X, zone.Size.Z) * 0.5, 5, 16)
 		elseif zone:IsA("Model") then
 			local okPiv, piv = pcall(zone.GetPivot, zone)
 			if okPiv and typeof(piv) == "CFrame" then
@@ -1003,41 +1021,24 @@ local function getOwnedAfkStation()
 			end
 		end
 	end
-	if zonePos == nil then
-		local origin = found:GetAttribute("Origin")
-		if typeof(origin) == "CFrame" then
-			zonePos = origin.Position
-		end
+	if zonePos == nil and originCF ~= nil then
+		zonePos = originCF.Position
 	end
-	return found, zonePos, level
+	if zonePos ~= nil then
+		Runtime.AfkZoneCache = {
+			station = found,
+			level = level,
+			zonePos = zonePos,
+			zoneRadius = zoneRadius,
+			originCF = originCF,
+		}
+	end
+	return found, zonePos, zoneRadius, originCF, level
 end
 
-local function getOwnAfkZoneGeometry()
-	local station, zonePos, level = getOwnedAfkStation()
-	if station == nil or zonePos == nil then
-		return nil, nil, 6, nil, level
-	end
-	local origin = station:GetAttribute("Origin")
-	local originCF = (typeof(origin) == "CFrame") and origin or nil
-	local zoneRadius = 6
-	local zone = station:FindFirstChild("Zone")
-	if zone ~= nil then
-		local maxR = 0
-		for _, desc in ipairs(zone:GetDescendants()) do
-			if desc:IsA("BasePart") then
-				local dx = desc.Position.X - zonePos.X
-				local dz = desc.Position.Z - zonePos.Z
-				local r = math.sqrt(dx * dx + dz * dz) + math.max(desc.Size.X, desc.Size.Z) * 0.5
-				if r > maxR then
-					maxR = r
-				end
-			end
-		end
-		if maxR > 0 then
-			zoneRadius = math.clamp(maxR, 5, 16)
-		end
-	end
-	return station, zonePos, zoneRadius, originCF, level
+local function getOwnedAfkStation()
+	local station, zonePos, _, _, level = getOwnAfkZoneGeometry()
+	return station, zonePos, level
 end
 
 local function isAfkSessionActive(station)
@@ -1364,22 +1365,23 @@ end
 local WallRayParams = RaycastParams.new()
 WallRayParams.FilterType = Enum.RaycastFilterType.Exclude
 WallRayParams.IgnoreWater = true
+local WallExcludeBuf = {}
 
 local function isPathBlockedByWall(fromPos, toPos)
-	local exclude = {}
+	table.clear(WallExcludeBuf)
 	local char = LocalPlayer.Character
 	if char ~= nil then
-		table.insert(exclude, char)
+		table.insert(WallExcludeBuf, char)
 	end
 	local stations = workspace:FindFirstChild("AfkStations")
 	if stations ~= nil then
-		table.insert(exclude, stations)
+		table.insert(WallExcludeBuf, stations)
 	end
 	local herdView = workspace:FindFirstChild("HerdView")
 	if herdView ~= nil then
-		table.insert(exclude, herdView)
+		table.insert(WallExcludeBuf, herdView)
 	end
-	WallRayParams.FilterDescendantsInstances = exclude
+	WallRayParams.FilterDescendantsInstances = WallExcludeBuf
 	local origin = Vector3.new(fromPos.X, fromPos.Y + 2, fromPos.Z)
 	local delta = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
 	if delta.Magnitude < 0.5 then
@@ -2277,10 +2279,17 @@ local function submitWordToTypeHunt(myGen, gui, lens, box, word)
 		local ok = pcall(firesignal, box.FocusLost, true)
 		return ok, ok and "firesignal" or "firesignal failed"
 	end
-	local vimOk, vim = pcall(function()
-		return game:GetService("VirtualInputManager")
-	end)
-	if vimOk and vim ~= nil then
+	local vim = Runtime.VirtualInputManager
+	if vim == nil then
+		local vimOk, svc = pcall(function()
+			return game:GetService("VirtualInputManager")
+		end)
+		if vimOk and svc ~= nil then
+			Runtime.VirtualInputManager = svc
+			vim = svc
+		end
+	end
+	if vim ~= nil then
 		local ok = pcall(function()
 			vim:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
 			task.wait(0.02)
@@ -2974,40 +2983,45 @@ local function readUnlockedAnimalsAttr()
 	return set
 end
 
+local IndexAdminStages = {
+	Hidden = true,
+	Candy = true,
+	Space = true,
+	Subzero = true,
+	Event = true,
+	Scaled = true,
+}
+
+local IndexOldToNewStage = {
+	Forest = "Ancient Forest",
+	Savanna = "Scorched Desert",
+	Jungle = "Jungle Ruins",
+	Desert = "Frozen Tundra",
+	Snow = "Rot Swamp",
+	Swamp = "Coral Reef",
+	Ocean = "Abyss",
+	["Deep Sea"] = "Red Canyon",
+	Dino = "Crystal Cave",
+	Circus = "Magma Forge",
+	Spooky = "Haunted Grave",
+	Volcano = "Storm Peaks",
+	Sakura = "Toxic Wasteland",
+	["Robot City"] = "Neon City",
+	Kingdom = "Sky Islands",
+	Myth = "Lost Temple",
+	["Alien Planet"] = "Deep Space",
+}
+
 local function readCreaturesByStage()
+	if Runtime.CreaturesStageCache ~= nil and Runtime.CreaturesStageNames ~= nil then
+		return Runtime.CreaturesStageCache, Runtime.CreaturesStageNames
+	end
 	local stageNames = {}
 	local stageIndexByLower = {}
 	for i, entry in ipairs(StaticScopeAreas) do
 		stageNames[i] = entry[2]
 		stageIndexByLower[string.lower(entry[2])] = i
 	end
-	local adminStages = {
-		Hidden = true,
-		Candy = true,
-		Space = true,
-		Subzero = true,
-		Event = true,
-		Scaled = true,
-	}
-	local oldToNew = {
-		Forest = "Ancient Forest",
-		Savanna = "Scorched Desert",
-		Jungle = "Jungle Ruins",
-		Desert = "Frozen Tundra",
-		Snow = "Rot Swamp",
-		Swamp = "Coral Reef",
-		Ocean = "Abyss",
-		["Deep Sea"] = "Red Canyon",
-		Dino = "Crystal Cave",
-		Circus = "Magma Forge",
-		Spooky = "Haunted Grave",
-		Volcano = "Storm Peaks",
-		Sakura = "Toxic Wasteland",
-		["Robot City"] = "Neon City",
-		Kingdom = "Sky Islands",
-		Myth = "Lost Temple",
-		["Alien Planet"] = "Deep Space",
-	}
 	local buckets = {}
 	for i = 1, #StaticScopeAreas do
 		buckets[i] = {}
@@ -3041,8 +3055,8 @@ local function readCreaturesByStage()
 	end
 	for _, animal in ipairs(list) do
 		if typeof(animal) == "table" and typeof(animal.name) == "string" and typeof(animal.stage) == "string" then
-			if animal.tier ~= "Mystery" and animal.tier ~= "Scaled" and not adminStages[animal.stage] then
-				local mapped = oldToNew[animal.stage] or animal.stage
+			if animal.tier ~= "Mystery" and animal.tier ~= "Scaled" and not IndexAdminStages[animal.stage] then
+				local mapped = IndexOldToNewStage[animal.stage] or animal.stage
 				local idx = stageIndexByLower[string.lower(mapped)] or stageIndexByLower[string.lower(animal.stage)]
 				if idx ~= nil then
 					table.insert(buckets[idx], animal)
@@ -3050,6 +3064,8 @@ local function readCreaturesByStage()
 			end
 		end
 	end
+	Runtime.CreaturesStageCache = buckets
+	Runtime.CreaturesStageNames = stageNames
 	return buckets, stageNames
 end
 
@@ -3207,8 +3223,11 @@ local function startAutoIndexLoop()
 	end
 	Runtime.IndexTask = task.spawn(function()
 		while not Runtime.Unloaded and myGen == Runtime.IndexGen and State.AutoCompleteIndex do
-			refreshIndexPlan(true)
-			task.wait(2.0)
+			local ok, err = pcall(refreshIndexPlan, true)
+			if not ok then
+				setIndexStatus("Err: " .. string.sub(tostring(err), 1, 40))
+			end
+			task.wait(5.0)
 		end
 		if myGen == Runtime.IndexGen then
 			Runtime.IndexTask = nil
@@ -3602,12 +3621,19 @@ local function setAntiAfk(enabled)
 	if not State.AntiAfk then
 		return
 	end
-	local vuOk, virtualUser = pcall(function()
-		return game:GetService("VirtualUser")
-	end)
-	if not vuOk or virtualUser == nil then
+	local virtualUser = Runtime.VirtualUser
+	if virtualUser == nil then
+		local vuOk, svc = pcall(function()
+			return game:GetService("VirtualUser")
+		end)
+		if vuOk and svc ~= nil then
+			Runtime.VirtualUser = svc
+			virtualUser = svc
+		end
+	end
+	if virtualUser == nil then
 		State.AntiAfk = false
-		safeSetElement(Runtime.Elements.AntiAfk, false)
+		setElementMuted(Runtime.Elements.AntiAfk, false)
 		notifyUser("Anti-AFK", "VirtualUser unavailable", 4)
 		return
 	end
@@ -3714,16 +3740,19 @@ local function resetAllDefaults()
 	safeSetElement(el.ScopeArea, { Defaults.ScopeArea })
 	safeSetElement(el.AntiAfk, Defaults.AntiAfk)
 	Runtime.Resetting = false
+	Runtime.UiMuteDepth = 0
 	if prevLucky ~= Defaults.LuckySwitch then
 		syncLuckySwitchRemote(Defaults.LuckySwitch)
 	end
 	applyScopeArea(Defaults.ScopeArea)
 	setAntiAfk(Defaults.AntiAfk)
+	startAutoIndexLoop()
 	startAutoCycleLoop()
 	stopAutoTrainSession(false)
 	startAutoHuntLoop()
 	startEquipBestLoop()
 	startExtrasLoop()
+	syncEventHuntState()
 	local diskResult = clearSavedConfigFile()
 	local msg = "Reset to defaults"
 	if diskResult == "cleared" then
@@ -3774,20 +3803,24 @@ local function cleanup()
 	Runtime.StatusGen = Runtime.StatusGen + 1
 	Runtime.ResetArmedUntil = 0
 	Runtime.Resetting = false
+	Runtime.UiMuteDepth = 0
 	Runtime.CycleTrainActive = false
 	Runtime.CycleHuntActive = false
 	Runtime.EventHuntActive = false
 	Runtime.ActiveEventName = ""
 	Runtime.PrevScopeAreaBeforeEvent = ""
-	Runtime.SyncingScopeUi = false
 	Runtime.LastEventCheckAt = 0
 	Runtime.LastQuestStatus = ""
-	Runtime.LastQuestCheckAt = 0
 	Runtime.LastSellAt = 0
 	Runtime.LastMutationText = ""
 	Runtime.LastIndexStatus = ""
-	Runtime.LastIndexCheckAt = 0
 	Runtime.EventCheckRunning = false
+	Runtime.AfkZoneCache = nil
+	Runtime.CreaturesStageCache = nil
+	Runtime.CreaturesStageNames = nil
+	Runtime.VirtualUser = nil
+	Runtime.VirtualInputManager = nil
+	table.clear(WallExcludeBuf)
 	Runtime.IndexGen = Runtime.IndexGen + 1
 	Runtime.IndexActive = false
 	Runtime.IndexAreaIdx = 0
@@ -3850,7 +3883,7 @@ local function cleanup()
 	end
 	table.clear(Runtime.Connections)
 	if Runtime.Rayfield ~= nil and typeof(Runtime.Rayfield.Destroy) == "function" then
-		local ok, err = pcall(function()
+		local ok, err = withExecIdentity(function()
 			Runtime.Rayfield:Destroy()
 		end)
 		if not ok then
@@ -3887,7 +3920,7 @@ local Window = Rayfield:CreateWindow({
 	Name = "Hunt Hub",
 	Icon = 0,
 	LoadingTitle = "Hunt Hub",
-	LoadingSubtitle = "Hunt + Pets",
+	LoadingSubtitle = "Hunt • Index • Pets",
 	ShowText = "Hunt Hub",
 	DisableRayfieldPrompts = false,
 	DisableBuildWarnings = true,
@@ -3906,59 +3939,32 @@ local UpgradesTab = Window:CreateTab("Upgrades", 0)
 local ExtrasTab = Window:CreateTab("Extras", 0)
 local SettingsTab = Window:CreateTab("Settings", 0)
 
-HuntTab:CreateSection("Hunt")
-Runtime.Elements.StatusLabel = HuntTab:CreateLabel("Status: Idle")
-
 local ScopeAreaChoices = getStaticScopeAreaList()
 
+HuntTab:CreateSection("Live Status")
+Runtime.Elements.StatusLabel = HuntTab:CreateLabel("Status: Idle")
+
+HuntTab:CreateSection("Automation")
 Runtime.Elements.AutoCycle = HuntTab:CreateToggle({
-	Name = "Auto Cycle",
+	Name = "Auto Cycle (Train + Hunt)",
 	CurrentValue = State.AutoCycle,
 	Flag = "AutoCycle",
 	Callback = safeCallback("AutoCycle", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoCycle = value == true
+		if State.AutoCycle then
+			if State.AutoTrain then
+				State.AutoTrain = false
+				setElementMuted(Runtime.Elements.AutoTrain, false)
+			end
+			if State.AutoHunt then
+				State.AutoHunt = false
+				setElementMuted(Runtime.Elements.AutoHunt, false)
+			end
+		end
 		task.spawn(startAutoCycleLoop)
-	end),
-})
-
-Runtime.Elements.TrainSecs = HuntTab:CreateInput({
-	Name = "Train Time (sec)",
-	CurrentValue = tostring(State.TrainSecs),
-	PlaceholderText = "60",
-	RemoveTextAfterFocusLost = false,
-	Flag = "TrainSecs",
-	Callback = safeCallback("TrainSecs", function(text)
-		if Runtime.Resetting then
-			return
-		end
-		local parsed, ok = parseDurationSeconds(text, State.TrainSecs)
-		if ok then
-			State.TrainSecs = parsed
-		else
-			notifyUser("Train Time", "Invalid value; kept " .. tostring(State.TrainSecs) .. "s", 3)
-		end
-	end),
-})
-
-Runtime.Elements.HuntSecs = HuntTab:CreateInput({
-	Name = "Hunt Time (sec)",
-	CurrentValue = tostring(State.HuntSecs),
-	PlaceholderText = "60",
-	RemoveTextAfterFocusLost = false,
-	Flag = "HuntSecs",
-	Callback = safeCallback("HuntSecs", function(text)
-		if Runtime.Resetting then
-			return
-		end
-		local parsed, ok = parseDurationSeconds(text, State.HuntSecs)
-		if ok then
-			State.HuntSecs = parsed
-		else
-			notifyUser("Hunt Time", "Invalid value; kept " .. tostring(State.HuntSecs) .. "s", 3)
-		end
 	end),
 })
 
@@ -3967,16 +3973,19 @@ Runtime.Elements.AutoTrain = HuntTab:CreateToggle({
 	CurrentValue = State.AutoTrain,
 	Flag = "AutoTrain",
 	Callback = safeCallback("AutoTrain", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoTrain = value == true
 		if State.AutoTrain then
+			if State.AutoCycle then
+				State.AutoCycle = false
+				setElementMuted(Runtime.Elements.AutoCycle, false)
+				task.spawn(startAutoCycleLoop)
+			end
 			if State.AutoHunt then
 				State.AutoHunt = false
-				Runtime.Resetting = true
-				safeSetElement(Runtime.Elements.AutoHunt, false)
-				Runtime.Resetting = false
+				setElementMuted(Runtime.Elements.AutoHunt, false)
 			end
 			task.spawn(function()
 				startAutoTrainLoop(false)
@@ -3995,16 +4004,19 @@ Runtime.Elements.AutoHunt = HuntTab:CreateToggle({
 	CurrentValue = State.AutoHunt,
 	Flag = "AutoHunt",
 	Callback = safeCallback("AutoHunt", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoHunt = value == true
 		if State.AutoHunt then
+			if State.AutoCycle then
+				State.AutoCycle = false
+				setElementMuted(Runtime.Elements.AutoCycle, false)
+				task.spawn(startAutoCycleLoop)
+			end
 			if State.AutoTrain then
 				State.AutoTrain = false
-				Runtime.Resetting = true
-				safeSetElement(Runtime.Elements.AutoTrain, false)
-				Runtime.Resetting = false
+				setElementMuted(Runtime.Elements.AutoTrain, false)
 			end
 			task.spawn(function()
 				stopAutoTrainSession(true)
@@ -4021,7 +4033,7 @@ Runtime.Elements.AutoHuntEvent = HuntTab:CreateToggle({
 	CurrentValue = State.AutoHuntEvent,
 	Flag = "AutoHuntEvent",
 	Callback = safeCallback("AutoHuntEvent", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoHuntEvent = value == true
@@ -4030,6 +4042,46 @@ Runtime.Elements.AutoHuntEvent = HuntTab:CreateToggle({
 	end),
 })
 
+HuntTab:CreateSection("Cycle Timers")
+Runtime.Elements.TrainSecs = HuntTab:CreateInput({
+	Name = "Train Duration (sec)",
+	CurrentValue = tostring(State.TrainSecs),
+	PlaceholderText = "60 (or 2m)",
+	RemoveTextAfterFocusLost = false,
+	Flag = "TrainSecs",
+	Callback = safeCallback("TrainSecs", function(text)
+		if isUiMuted() then
+			return
+		end
+		local parsed, ok = parseDurationSeconds(text, State.TrainSecs)
+		if ok then
+			State.TrainSecs = parsed
+		else
+			notifyUser("Train Duration", "Invalid value; kept " .. tostring(State.TrainSecs) .. "s", 3)
+		end
+	end),
+})
+
+Runtime.Elements.HuntSecs = HuntTab:CreateInput({
+	Name = "Hunt Duration (sec)",
+	CurrentValue = tostring(State.HuntSecs),
+	PlaceholderText = "60 (or 2m)",
+	RemoveTextAfterFocusLost = false,
+	Flag = "HuntSecs",
+	Callback = safeCallback("HuntSecs", function(text)
+		if isUiMuted() then
+			return
+		end
+		local parsed, ok = parseDurationSeconds(text, State.HuntSecs)
+		if ok then
+			State.HuntSecs = parsed
+		else
+			notifyUser("Hunt Duration", "Invalid value; kept " .. tostring(State.HuntSecs) .. "s", 3)
+		end
+	end),
+})
+
+HuntTab:CreateSection("Target Filters")
 Runtime.Elements.MinRarity = HuntTab:CreateDropdown({
 	Name = "Min Rarity",
 	Options = MinRarityChoices,
@@ -4037,7 +4089,7 @@ Runtime.Elements.MinRarity = HuntTab:CreateDropdown({
 	MultipleOptions = false,
 	Flag = "MinRarity",
 	Callback = safeCallback("MinRarity", function(option)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.MinRarity = validateChoice(option, MinRarityChoices, Defaults.MinRarity)
@@ -4051,7 +4103,7 @@ Runtime.Elements.MinSize = HuntTab:CreateDropdown({
 	MultipleOptions = false,
 	Flag = "MinSize",
 	Callback = safeCallback("MinSize", function(option)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.MinSize = validateChoice(option, MinSizeChoices, Defaults.MinSize)
@@ -4065,25 +4117,25 @@ Runtime.Elements.SelectedMutations = HuntTab:CreateDropdown({
 	MultipleOptions = true,
 	Flag = "SelectedMutations",
 	Callback = safeCallback("SelectedMutations", function(option)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.SelectedMutations = validateMultiChoice(option, MutationChoices)
 		setMutationSelectedLabel()
 	end),
 })
+Runtime.Elements.MutationsLabel = HuntTab:CreateLabel("Active Mutations: All")
 
-Runtime.Elements.MutationsLabel = HuntTab:CreateLabel("Selected: All")
+IndexTab:CreateSection("Index Progress")
+Runtime.Elements.IndexStatusLabel = IndexTab:CreateLabel("Index: Syncing...")
 
-IndexTab:CreateSection("Index Completion")
-Runtime.Elements.IndexStatusLabel = IndexTab:CreateLabel("Index: Waiting for sync...")
-
+IndexTab:CreateSection("Automation")
 Runtime.Elements.AutoCompleteIndex = IndexTab:CreateToggle({
 	Name = "Auto Complete Index",
 	CurrentValue = State.AutoCompleteIndex,
 	Flag = "AutoCompleteIndex",
 	Callback = safeCallback("AutoCompleteIndex", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoCompleteIndex = value == true
@@ -4091,15 +4143,16 @@ Runtime.Elements.AutoCompleteIndex = IndexTab:CreateToggle({
 	end),
 })
 
-PetsTab:CreateSection("Pets")
-Runtime.Elements.PetStatusLabel = PetsTab:CreateLabel("Pets: Waiting for sync...")
+PetsTab:CreateSection("Pet Status")
+Runtime.Elements.PetStatusLabel = PetsTab:CreateLabel("Pets: Syncing...")
 
+PetsTab:CreateSection("Automation")
 Runtime.Elements.AutoEquipBest = PetsTab:CreateToggle({
 	Name = "Auto Equip Best",
 	CurrentValue = State.AutoEquipBest,
 	Flag = "AutoEquipBest",
 	Callback = safeCallback("AutoEquipBest", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoEquipBest = value == true
@@ -4112,7 +4165,7 @@ Runtime.Elements.AutoSellPets = PetsTab:CreateToggle({
 	CurrentValue = State.AutoSellPets,
 	Flag = "AutoSellPets",
 	Callback = safeCallback("AutoSellPets", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoSellPets = value == true
@@ -4120,15 +4173,15 @@ Runtime.Elements.AutoSellPets = PetsTab:CreateToggle({
 	end),
 })
 
-PetsTab:CreateSection("Scope")
+PetsTab:CreateSection("Scope Area")
 Runtime.Elements.ScopeArea = PetsTab:CreateDropdown({
-	Name = "Scope Area",
+	Name = "Target Area",
 	Options = ScopeAreaChoices,
 	CurrentOption = { State.ScopeArea },
 	MultipleOptions = false,
 	Flag = "ScopeArea",
 	Callback = safeCallback("ScopeArea", function(option)
-		if Runtime.Resetting or Runtime.SyncingScopeUi then
+		if isUiMuted() then
 			return
 		end
 		local selected = validateChoice(option, Runtime.ScopeAreaOptions, Defaults.ScopeArea)
@@ -4139,14 +4192,13 @@ Runtime.Elements.ScopeArea = PetsTab:CreateDropdown({
 	end),
 })
 
-UpgradesTab:CreateSection("Upgrades")
-
+UpgradesTab:CreateSection("Auto Upgrades")
 Runtime.Elements.AutoKeyboard = UpgradesTab:CreateToggle({
 	Name = "Auto Buy/Equip Best Keyboard",
 	CurrentValue = State.AutoKeyboard,
 	Flag = "AutoKeyboard",
 	Callback = safeCallback("AutoKeyboard", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoKeyboard = value == true
@@ -4159,7 +4211,7 @@ Runtime.Elements.AutoPenUpgrade = UpgradesTab:CreateToggle({
 	CurrentValue = State.AutoPenUpgrade,
 	Flag = "AutoPenUpgrade",
 	Callback = safeCallback("AutoPenUpgrade", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoPenUpgrade = value == true
@@ -4172,7 +4224,7 @@ Runtime.Elements.AutoDeskUpgrade = UpgradesTab:CreateToggle({
 	CurrentValue = State.AutoDeskUpgrade,
 	Flag = "AutoDeskUpgrade",
 	Callback = safeCallback("AutoDeskUpgrade", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoDeskUpgrade = value == true
@@ -4180,13 +4232,16 @@ Runtime.Elements.AutoDeskUpgrade = UpgradesTab:CreateToggle({
 	end),
 })
 
+ExtrasTab:CreateSection("Daily Quests")
+Runtime.Elements.QuestStatusLabel = ExtrasTab:CreateLabel("Quests: Syncing...")
+
 ExtrasTab:CreateSection("QoL Automation")
 Runtime.Elements.AutoOfflineClaim = ExtrasTab:CreateToggle({
 	Name = "Auto Claim Offline Earnings",
 	CurrentValue = State.AutoOfflineClaim,
 	Flag = "AutoOfflineClaim",
 	Callback = safeCallback("AutoOfflineClaim", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoOfflineClaim = value == true
@@ -4199,7 +4254,7 @@ Runtime.Elements.AutoFreeChest = ExtrasTab:CreateToggle({
 	CurrentValue = State.AutoFreeChest,
 	Flag = "AutoFreeChest",
 	Callback = safeCallback("AutoFreeChest", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.AutoFreeChest = value == true
@@ -4212,7 +4267,7 @@ Runtime.Elements.LuckySwitch = ExtrasTab:CreateToggle({
 	CurrentValue = State.LuckySwitch,
 	Flag = "LuckySwitch",
 	Callback = safeCallback("LuckySwitch", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		State.LuckySwitch = value == true
@@ -4222,23 +4277,20 @@ Runtime.Elements.LuckySwitch = ExtrasTab:CreateToggle({
 	end),
 })
 
-ExtrasTab:CreateSection("Daily Quests")
-Runtime.Elements.QuestStatusLabel = ExtrasTab:CreateLabel("Quests: Checking...")
-
-SettingsTab:CreateSection("Safety")
+SettingsTab:CreateSection("Protection")
 Runtime.Elements.AntiAfk = SettingsTab:CreateToggle({
 	Name = "Anti-AFK",
 	CurrentValue = State.AntiAfk,
 	Flag = "AntiAfk",
 	Callback = safeCallback("AntiAfk", function(value)
-		if Runtime.Resetting then
+		if isUiMuted() then
 			return
 		end
 		setAntiAfk(value == true)
 	end),
 })
 
-SettingsTab:CreateSection("Config")
+SettingsTab:CreateSection("Configuration")
 Runtime.Elements.ResetStatusLabel = SettingsTab:CreateLabel("Config: Ready")
 SettingsTab:CreateButton({
 	Name = "Reset Config (Tap Twice)",
@@ -4247,7 +4299,7 @@ SettingsTab:CreateButton({
 	end),
 })
 
-SettingsTab:CreateSection("Controls")
+SettingsTab:CreateSection("Session")
 SettingsTab:CreateButton({
 	Name = "Unload UI",
 	Callback = safeCallback("UnloadUI", function()
@@ -4274,6 +4326,7 @@ local connOk2, respawnConn = pcall(function()
 			Runtime.TypeStuckSince = 0
 			Runtime.SeatExitAt = 0
 			Runtime.InputOwner = "none"
+			Runtime.AfkZoneCache = nil
 			clearInFlight()
 		end
 	end)
@@ -4301,7 +4354,10 @@ for _, attrName in ipairs({ "UnlockedAnimals", "ScopePoints" }) do
 		return LocalPlayer:GetAttributeChangedSignal(attrName):Connect(function()
 			if not Runtime.Unloaded then
 				task.spawn(function()
-					refreshIndexPlan(State.AutoCompleteIndex)
+					local ok, err = pcall(refreshIndexPlan, State.AutoCompleteIndex)
+					if not ok then
+						setIndexStatus("Err: " .. string.sub(tostring(err), 1, 40))
+					end
 				end)
 			end
 		end)
@@ -4311,27 +4367,40 @@ for _, attrName in ipairs({ "UnlockedAnimals", "ScopePoints" }) do
 	end
 end
 
+local okQuest, questConn = pcall(function()
+	return LocalPlayer:GetAttributeChangedSignal("DailyQuests"):Connect(function()
+		if not Runtime.Unloaded and typeof(updateQuestStatusLabel) == "function" then
+			task.spawn(function()
+				pcall(updateQuestStatusLabel)
+			end)
+		end
+	end)
+end)
+if okQuest and questConn ~= nil then
+	table.insert(Runtime.Connections, questConn)
+end
+
 startStatusRenderer()
 task.spawn(requestPetSync)
 task.spawn(function()
 	local liveTiers = getLiveMinRarityChoices()
 	local minDrop = Runtime.Elements.MinRarity
 	if minDrop ~= nil and typeof(minDrop.Refresh) == "function" and not Runtime.Unloaded then
-		pcall(function()
+		withExecIdentity(function()
 			minDrop:Refresh(liveTiers)
 		end)
 	end
 	local liveSizes = getLiveMinSizeChoices()
 	local sizeDrop = Runtime.Elements.MinSize
 	if sizeDrop ~= nil and typeof(sizeDrop.Refresh) == "function" and not Runtime.Unloaded then
-		pcall(function()
+		withExecIdentity(function()
 			sizeDrop:Refresh(liveSizes)
 		end)
 	end
 	local liveMuts = getLiveMutationChoices()
 	local mutDrop = Runtime.Elements.SelectedMutations
 	if mutDrop ~= nil and typeof(mutDrop.Refresh) == "function" and not Runtime.Unloaded then
-		pcall(function()
+		withExecIdentity(function()
 			mutDrop:Refresh(liveMuts)
 		end)
 	end
@@ -4341,24 +4410,30 @@ task.spawn(function()
 	if not ok then
 		setIndexStatus("Err: " .. string.sub(tostring(err), 1, 40))
 	end
+	if typeof(updateQuestStatusLabel) == "function" then
+		pcall(updateQuestStatusLabel)
+	end
 end)
 task.spawn(function()
 	local refreshed = buildScopeAreaList()
 	local drop = Runtime.Elements.ScopeArea
 	if drop ~= nil and typeof(drop.Refresh) == "function" and not Runtime.Unloaded then
-		pcall(function()
+		withExecIdentity(function()
 			drop:Refresh(refreshed)
 		end)
 	end
 end)
 
-local cfgOk, cfgErr = pcall(function()
+local cfgOk, cfgErr = withExecIdentity(function()
 	Rayfield:LoadConfiguration()
 end)
 if not cfgOk then
 	warn("HuntHub LoadConfiguration failed: " .. tostring(cfgErr))
 end
 
+if State.AutoHuntEvent and not Runtime.Unloaded then
+	task.spawn(syncEventHuntState)
+end
 if State.AntiAfk and not Runtime.Unloaded then
 	task.spawn(function()
 		setAntiAfk(true)
