@@ -187,7 +187,6 @@ local Runtime = {
 	PrevScopeAreaBeforeEvent = "",
 	SyncingScopeUi = false,
 	LastEventCheckAt = 0,
-	LastEventCountdown = "",
 	LastQuestStatus = "",
 	LastQuestCheckAt = 0,
 	LastSellAt = 0,
@@ -477,16 +476,6 @@ local function setScopeAreaDropdownUi(choice)
 	Runtime.SyncingScopeUi = false
 end
 
-local function formatCountdown(seconds)
-	local s = math.max(0, math.floor(seconds))
-	if s >= 3600 then
-		return string.format("%dh %dm", math.floor(s / 3600), math.floor((s % 3600) / 60))
-	elseif s >= 60 then
-		return string.format("%dm %02ds", math.floor(s / 60), s % 60)
-	end
-	return string.format("%ds", s)
-end
-
 local function formatShortNumber(n)
 	if not isFiniteNumber(n) then
 		return "?"
@@ -584,7 +573,6 @@ end
 local syncEventHuntState = nil
 local applyScopeArea = nil
 local refreshIndexPlan = nil
-local updateEventCountdownLabel = nil
 local updateQuestStatusLabel = nil
 
 local function startStatusRenderer()
@@ -610,9 +598,6 @@ local function startStatusRenderer()
 						setIndexStatus("Err: " .. string.sub(tostring(err), 1, 40))
 					end
 				end)
-			end
-			if typeof(updateEventCountdownLabel) == "function" then
-				pcall(updateEventCountdownLabel)
 			end
 			if now - Runtime.LastQuestCheckAt >= 2.0 and typeof(updateQuestStatusLabel) == "function" then
 				Runtime.LastQuestCheckAt = now
@@ -1306,6 +1291,13 @@ local function walkToPos(targetPos, arriveRadius, timeoutSec, statusField, statu
 				local detourPos = targetPos
 				if len > 0.01 then
 					detourPos = hrp.Position + Vector3.new((-dz / len) * 4 * side, 0, (dx / len) * 4 * side)
+					if not isTrainWalk then
+						local _, aZonePos, aZoneRad = getOwnAfkZoneGeometry()
+						if aZonePos ~= nil and xzDistance(detourPos, aZonePos) < (aZoneRad + 5) then
+							side = -side
+							detourPos = hrp.Position + Vector3.new((-dz / len) * 4 * side, 0, (dx / len) * 4 * side)
+						end
+					end
 				end
 				local canJump = not isTrainWalk and not isAfkSessionActive()
 				if isTrainWalk and dist > 25 then
@@ -1369,11 +1361,39 @@ local function walkToPos(targetPos, arriveRadius, timeoutSec, statusField, statu
 	return false, "Cancelled"
 end
 
+local WallRayParams = RaycastParams.new()
+WallRayParams.FilterType = Enum.RaycastFilterType.Exclude
+WallRayParams.IgnoreWater = true
+
+local function isPathBlockedByWall(fromPos, toPos)
+	local exclude = {}
+	local char = LocalPlayer.Character
+	if char ~= nil then
+		table.insert(exclude, char)
+	end
+	local stations = workspace:FindFirstChild("AfkStations")
+	if stations ~= nil then
+		table.insert(exclude, stations)
+	end
+	local herdView = workspace:FindFirstChild("HerdView")
+	if herdView ~= nil then
+		table.insert(exclude, herdView)
+	end
+	WallRayParams.FilterDescendantsInstances = exclude
+	local origin = Vector3.new(fromPos.X, fromPos.Y + 2, fromPos.Z)
+	local delta = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+	if delta.Magnitude < 0.5 then
+		return false
+	end
+	local ok, hit = pcall(workspace.Raycast, workspace, origin, delta, WallRayParams)
+	return ok and hit ~= nil
+end
+
 local function walkOutOfOwnAfkZone(isStillValid, scopeTargetPos)
 	if isTrainPhaseActive() or LocalPlayer:GetAttribute("AfkTraining") == true then
 		return true
 	end
-	local station, zonePos, zoneRadius, originCF = getOwnAfkZoneGeometry()
+	local station, zonePos, zoneRadius = getOwnAfkZoneGeometry()
 	if station == nil or zonePos == nil then
 		return true
 	end
@@ -1381,87 +1401,95 @@ local function walkOutOfOwnAfkZone(isStillValid, scopeTargetPos)
 	if hrp == nil then
 		return false
 	end
+	local avoidRadius = zoneRadius + 5
 	local distFromZone = xzDistance(hrp.Position, zonePos)
-	if distFromZone > (zoneRadius + 4) then
+	if distFromZone >= avoidRadius then
 		return true
 	end
-	local exitDir = nil
-	if originCF ~= nil then
-		local lv = originCF.LookVector
-		local flat = Vector3.new(-lv.X, 0, -lv.Z)
-		if flat.Magnitude > 0.05 then
-			exitDir = flat.Unit
-		end
-	end
-	if exitDir == nil then
-		local away = Vector3.new(hrp.Position.X - zonePos.X, 0, hrp.Position.Z - zonePos.Z)
-		if away.Magnitude > 0.05 then
-			exitDir = away.Unit
-		else
-			exitDir = Vector3.new(0, 0, 1)
-		end
-	end
-	if typeof(scopeTargetPos) == "Vector3" then
+	local away = Vector3.new(hrp.Position.X - zonePos.X, 0, hrp.Position.Z - zonePos.Z)
+	local baseDir = nil
+	if away.Magnitude > 0.25 then
+		baseDir = away.Unit
+	elseif typeof(scopeTargetPos) == "Vector3" then
 		local toScope = Vector3.new(scopeTargetPos.X - zonePos.X, 0, scopeTargetPos.Z - zonePos.Z)
 		if toScope.Magnitude > 0.05 then
-			local scopeUnit = toScope.Unit
-			if exitDir:Dot(scopeUnit) > 0.15 then
-				local blended = exitDir + scopeUnit * 0.6
-				if blended.Magnitude > 0.05 then
-					exitDir = blended.Unit
-				end
+			baseDir = toScope.Unit
+		end
+	end
+	if baseDir == nil then
+		baseDir = Vector3.new(0, 0, 1)
+	end
+	local pushDist = avoidRadius + 3
+	local candidates = {
+		baseDir,
+		Vector3.new(-baseDir.Z, 0, baseDir.X),
+		Vector3.new(baseDir.Z, 0, -baseDir.X),
+	}
+	local bestPos = nil
+	local bestScore = math.huge
+	for _, dir in ipairs(candidates) do
+		local candPos = Vector3.new(zonePos.X + dir.X * pushDist, hrp.Position.Y, zonePos.Z + dir.Z * pushDist)
+		if not isPathBlockedByWall(hrp.Position, candPos) then
+			local score = typeof(scopeTargetPos) == "Vector3" and xzDistance(candPos, scopeTargetPos) or xzDistance(hrp.Position, candPos)
+			if score < bestScore then
+				bestScore = score
+				bestPos = candPos
 			end
 		end
 	end
-	local pushDist = zoneRadius + 6
-	local exitPos = Vector3.new(zonePos.X + exitDir.X * pushDist, hrp.Position.Y, zonePos.Z + exitDir.Z * pushDist)
-	local ok = walkToPos(exitPos, 3, 8, nil, "", isStillValid, false)
-	return ok
+	local exitPos = bestPos or Vector3.new(zonePos.X + baseDir.X * pushDist, hrp.Position.Y, zonePos.Z + baseDir.Z * pushDist)
+	return walkToPos(exitPos, 3, 8, nil, "", isStillValid, false)
 end
 
 local function getScopeDetourWaypoint(fromPos, targetPos)
-	local station, zonePos, zoneRadius, originCF = getOwnAfkZoneGeometry()
+	local station, zonePos, zoneRadius = getOwnAfkZoneGeometry()
 	if station == nil or zonePos == nil then
 		return nil
 	end
-	local ax = fromPos.X
-	local az = fromPos.Z
-	local bx = targetPos.X
-	local bz = targetPos.Z
-	local abx = bx - ax
-	local abz = bz - az
+	local avoidRadius = zoneRadius + 5
+	local ax, az = fromPos.X, fromPos.Z
+	local bx, bz = targetPos.X, targetPos.Z
+	local abx, abz = bx - ax, bz - az
 	local abLenSq = abx * abx + abz * abz
 	if abLenSq < 1 then
 		return nil
 	end
 	local t = math.clamp(((zonePos.X - ax) * abx + (zonePos.Z - az) * abz) / abLenSq, 0, 1)
-	if t <= 0.02 or t >= 0.98 then
+	if t >= 0.98 then
 		return nil
 	end
 	local cx = ax + abx * t
 	local cz = az + abz * t
 	local cdx = zonePos.X - cx
 	local cdz = zonePos.Z - cz
-	local segDist = math.sqrt(cdx * cdx + cdz * cdz)
-	if segDist >= (zoneRadius + 3) then
+	if math.sqrt(cdx * cdx + cdz * cdz) >= avoidRadius then
 		return nil
 	end
-	local sideVec = nil
-	if originCF ~= nil then
-		local rv = originCF.RightVector
-		local flat = Vector3.new(rv.X, 0, rv.Z)
-		if flat.Magnitude > 0.05 then
-			sideVec = flat.Unit
-		end
-	end
-	if sideVec == nil then
+	local toZoneX = zonePos.X - ax
+	local toZoneZ = zonePos.Z - az
+	local toZoneLen = math.sqrt(toZoneX * toZoneX + toZoneZ * toZoneZ)
+	local perpX, perpZ
+	if toZoneLen > 0.1 then
+		perpX = -toZoneZ / toZoneLen
+		perpZ = toZoneX / toZoneLen
+	else
 		local abLen = math.sqrt(abLenSq)
-		sideVec = Vector3.new(-abz / abLen, 0, abx / abLen)
+		perpX = -abz / abLen
+		perpZ = abx / abLen
 	end
-	local offset = zoneRadius + 6
-	local optA = Vector3.new(zonePos.X + sideVec.X * offset, fromPos.Y, zonePos.Z + sideVec.Z * offset)
-	local optB = Vector3.new(zonePos.X - sideVec.X * offset, fromPos.Y, zonePos.Z - sideVec.Z * offset)
-	if xzDistance(optA, targetPos) <= xzDistance(optB, targetPos) then
+	local offset = avoidRadius + 4
+	local optA = Vector3.new(zonePos.X + perpX * offset, fromPos.Y, zonePos.Z + perpZ * offset)
+	local optB = Vector3.new(zonePos.X - perpX * offset, fromPos.Y, zonePos.Z - perpZ * offset)
+	local aBlocked = isPathBlockedByWall(fromPos, optA)
+	local bBlocked = isPathBlockedByWall(fromPos, optB)
+	if aBlocked and not bBlocked then
+		return optB
+	elseif bBlocked and not aBlocked then
+		return optA
+	end
+	local costA = xzDistance(fromPos, optA) + xzDistance(optA, targetPos)
+	local costB = xzDistance(fromPos, optB) + xzDistance(optB, targetPos)
+	if costA <= costB then
 		return optA
 	end
 	return optB
@@ -2604,43 +2632,6 @@ local function restoreAfterEvent()
 	else
 		startAutoHuntLoop()
 	end
-end
-
-updateEventCountdownLabel = function()
-	local cur = getActiveWeatherEvent()
-	if cur ~= nil and typeof(cur.Name) == "string" and cur.Name ~= "" then
-		local clockMod = loadSharedModule("Clock")
-		local nowTime = os.time()
-		if clockMod ~= nil and typeof(clockMod.now) == "function" then
-			local okN, cN = pcall(clockMod.now)
-			if okN and isFiniteNumber(cN) then
-				nowTime = cN
-			end
-		end
-		if isFiniteNumber(cur.Until) and cur.Until > nowTime then
-			safeSetLabel(Runtime.Elements.EventCountdownLabel, "Event: " .. cur.Name .. " ACTIVE (" .. formatCountdown(cur.Until - nowTime) .. ")", "LastEventCountdown")
-		else
-			safeSetLabel(Runtime.Elements.EventCountdownLabel, "Event: " .. cur.Name .. " ACTIVE", "LastEventCountdown")
-		end
-		return
-	end
-	local weather = loadSharedModule("Weather")
-	local clockMod = loadSharedModule("Clock")
-	if weather ~= nil and typeof(weather.nextStart) == "function" then
-		local okNext, startAt, nextEv = pcall(weather.nextStart)
-		if okNext and isFiniteNumber(startAt) and typeof(nextEv) == "table" and typeof(nextEv.Name) == "string" then
-			local nowTime = os.time()
-			if clockMod ~= nil and typeof(clockMod.now) == "function" then
-				local okN, cN = pcall(clockMod.now)
-				if okN and isFiniteNumber(cN) then
-					nowTime = cN
-				end
-			end
-			safeSetLabel(Runtime.Elements.EventCountdownLabel, "Next: " .. nextEv.Name .. " in " .. formatCountdown(startAt - nowTime), "LastEventCountdown")
-			return
-		end
-	end
-	safeSetLabel(Runtime.Elements.EventCountdownLabel, "Event: None scheduled", "LastEventCountdown")
 end
 
 updateQuestStatusLabel = function()
@@ -3790,7 +3781,6 @@ local function cleanup()
 	Runtime.PrevScopeAreaBeforeEvent = ""
 	Runtime.SyncingScopeUi = false
 	Runtime.LastEventCheckAt = 0
-	Runtime.LastEventCountdown = ""
 	Runtime.LastQuestStatus = ""
 	Runtime.LastQuestCheckAt = 0
 	Runtime.LastSellAt = 0
@@ -3918,7 +3908,6 @@ local SettingsTab = Window:CreateTab("Settings", 0)
 
 HuntTab:CreateSection("Hunt")
 Runtime.Elements.StatusLabel = HuntTab:CreateLabel("Status: Idle")
-Runtime.Elements.EventCountdownLabel = HuntTab:CreateLabel("Event: Checking...")
 
 local ScopeAreaChoices = getStaticScopeAreaList()
 
