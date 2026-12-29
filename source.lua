@@ -116,7 +116,7 @@ local Defaults = {
 	HuntSecs = 60,
 	AutoTrain = false,
 	AutoHunt = false,
-	AutoHuntEvent = false,
+	AutoHuntEvent = true,
 	MinRarity = "Any",
 	MinSize = "Any",
 	SelectedMutations = {},
@@ -163,8 +163,10 @@ local Runtime = {
 	CycleHuntActive = false,
 	EventHuntActive = false,
 	ActiveEventName = "",
+	PrevScopeAreaBeforeEvent = "",
 	LastEventCheckAt = 0,
 	EventCheckRunning = false,
+	LastMutationText = "",
 	IndexGen = 0,
 	IndexTask = nil,
 	IndexActive = false,
@@ -174,7 +176,8 @@ local Runtime = {
 	IndexTotalUnlocked = 0,
 	IndexTotalAnimals = 0,
 	IndexUnindexed = {},
-	IndexUnindexedWords = {},
+	IndexMissingTiers = {},
+	IndexMissingPreview = "",
 	IndexCompleteNotified = false,
 	LastIndexStatus = "",
 	LastIndexCheckAt = 0,
@@ -338,7 +341,10 @@ local function formatSelectedMutations()
 			table.insert(out, name)
 		end
 	end
-	return table.concat(out, ",")
+	if #out == 0 then
+		return "All"
+	end
+	return table.concat(out, ", ")
 end
 
 local TypeIgnoreWords = {
@@ -355,6 +361,9 @@ local function isEventHuntOverrideActive()
 end
 
 local function isIndexHuntOverrideActive()
+	if isEventHuntOverrideActive() then
+		return false
+	end
 	return State.AutoCompleteIndex == true and Runtime.IndexActive == true
 end
 
@@ -394,12 +403,13 @@ local function safeSetLabel(labelHandle, text, cacheKey)
 	if Runtime[cacheKey] == text then
 		return
 	end
-	Runtime[cacheKey] = text
 	if labelHandle ~= nil and typeof(labelHandle.Set) == "function" then
 		local ok, err = pcall(function()
 			labelHandle:Set(text)
 		end)
-		if not ok then
+		if ok then
+			Runtime[cacheKey] = text
+		else
 			warn("HuntHub label update failed: " .. tostring(err))
 		end
 	end
@@ -411,6 +421,10 @@ end
 
 local function setIndexStatus(text)
 	safeSetLabel(Runtime.Elements.IndexStatusLabel, "Index: " .. text, "LastIndexStatus")
+end
+
+local function setMutationSelectedLabel()
+	safeSetLabel(Runtime.Elements.MutationsLabel, "Selected: " .. formatSelectedMutations(), "LastMutationText")
 end
 
 local function formatShortNumber(n)
@@ -501,6 +515,8 @@ local function cancelThread(handle)
 end
 
 local syncEventHuntState = nil
+local applyScopeArea = nil
+local refreshIndexPlan = nil
 
 local function startStatusRenderer()
 	Runtime.StatusGen = Runtime.StatusGen + 1
@@ -516,6 +532,15 @@ local function startStatusRenderer()
 			if State.AutoHuntEvent and now - Runtime.LastEventCheckAt >= 1.5 and typeof(syncEventHuntState) == "function" then
 				Runtime.LastEventCheckAt = now
 				task.spawn(syncEventHuntState)
+			end
+			if now - Runtime.LastIndexCheckAt >= 2.0 and typeof(refreshIndexPlan) == "function" then
+				Runtime.LastIndexCheckAt = now
+				task.spawn(function()
+					local ok, err = pcall(refreshIndexPlan, State.AutoCompleteIndex)
+					if not ok then
+						setIndexStatus("Err: " .. string.sub(tostring(err), 1, 40))
+					end
+				end)
 			end
 			local composed = "Status: " .. composeStatusText()
 			safeSetLabel(Runtime.Elements.StatusLabel, composed, "LastRenderedStatus")
@@ -2075,8 +2100,11 @@ local function findBestLensWord(lens)
 		if not isIndexHuntOverrideActive() and not meetsMinRarity(eggs, tier) then
 			continue
 		end
-		if isIndexHuntOverrideActive() and not Runtime.IndexUnindexedWords[word] then
-			continue
+		if isIndexHuntOverrideActive() then
+			local wantTier = tier ~= nil and Runtime.IndexMissingTiers[tier] == true
+			if not wantTier then
+				continue
+			end
 		end
 		local better = false
 		if bestWord == nil then
@@ -2479,6 +2507,27 @@ local function startAutoCycleLoop()
 	end)
 end
 
+local function restoreAfterEvent()
+	if Runtime.PrevScopeAreaBeforeEvent ~= "" then
+		local prev = Runtime.PrevScopeAreaBeforeEvent
+		Runtime.PrevScopeAreaBeforeEvent = ""
+		State.ScopeArea = prev
+		if typeof(applyScopeArea) == "function" then
+			applyScopeArea(prev)
+		end
+	end
+	if isIndexHuntOverrideActive() then
+		startAutoHuntLoop()
+	elseif State.AutoCycle then
+		startAutoCycleLoop()
+	elseif State.AutoTrain then
+		stopHuntAndTypeLoops()
+		startAutoTrainLoop(false)
+	else
+		startAutoHuntLoop()
+	end
+end
+
 syncEventHuntState = function()
 	if Runtime.Unloaded or Runtime.EventCheckRunning then
 		return
@@ -2489,14 +2538,7 @@ syncEventHuntState = function()
 			if Runtime.EventHuntActive then
 				Runtime.EventHuntActive = false
 				Runtime.ActiveEventName = ""
-				if State.AutoCycle then
-					startAutoCycleLoop()
-				elseif State.AutoTrain then
-					stopHuntAndTypeLoops()
-					startAutoTrainLoop(false)
-				else
-					startAutoHuntLoop()
-				end
+				restoreAfterEvent()
 			end
 			return
 		end
@@ -2507,20 +2549,19 @@ syncEventHuntState = function()
 			Runtime.ActiveEventName = evName
 			if not Runtime.EventHuntActive then
 				Runtime.EventHuntActive = true
+				Runtime.PrevScopeAreaBeforeEvent = State.ScopeArea
+				State.ScopeArea = "Max (Auto)"
+				if typeof(applyScopeArea) == "function" then
+					Runtime.LastScopeUseAt = 0
+					applyScopeArea("Max (Auto)")
+				end
 				stopAutoTrainSession(true)
 				startAutoHuntLoop()
 			end
 		elseif Runtime.EventHuntActive then
 			Runtime.EventHuntActive = false
 			Runtime.ActiveEventName = ""
-			if State.AutoCycle then
-				startAutoCycleLoop()
-			elseif State.AutoTrain then
-				stopHuntAndTypeLoops()
-				startAutoTrainLoop(false)
-			else
-				startAutoHuntLoop()
-			end
+			restoreAfterEvent()
 		end
 	end)
 	Runtime.EventCheckRunning = false
@@ -2702,7 +2743,7 @@ local function buildScopeAreaList()
 	return options
 end
 
-local function applyScopeArea(choice)
+applyScopeArea = function(choice)
 	if Runtime.Unloaded then
 		return
 	end
@@ -2821,18 +2862,103 @@ local function resolveScopeAreaIndexByName(animalIndex, stageName)
 	return nil, shownTarget
 end
 
-local function refreshIndexPlan(applyArea)
-	local animalIndex = loadSharedModule("AnimalIndex")
-	if animalIndex == nil or typeof(animalIndex.stages) ~= "function" or typeof(animalIndex.unlocked) ~= "function" or typeof(animalIndex.hunted) ~= "function" then
-		setIndexStatus("AnimalIndex unavailable")
+local function readUnlockedAnimalsAttr()
+	local set = {}
+	local raw = LocalPlayer:GetAttribute("UnlockedAnimals")
+	if typeof(raw) == "string" and raw ~= "" then
+		for name in string.gmatch(raw, "[^,]+") do
+			set[name] = true
+		end
+	end
+	return set
+end
+
+local function readCreaturesByStage()
+	local stageNames = {}
+	local stageIndexByLower = {}
+	for i, entry in ipairs(StaticScopeAreas) do
+		stageNames[i] = entry[2]
+		stageIndexByLower[string.lower(entry[2])] = i
+	end
+	local adminStages = {
+		Hidden = true,
+		Candy = true,
+		Space = true,
+		Subzero = true,
+		Event = true,
+		Scaled = true,
+	}
+	local oldToNew = {
+		Forest = "Ancient Forest",
+		Savanna = "Scorched Desert",
+		Jungle = "Jungle Ruins",
+		Desert = "Frozen Tundra",
+		Snow = "Rot Swamp",
+		Swamp = "Coral Reef",
+		Ocean = "Abyss",
+		["Deep Sea"] = "Red Canyon",
+		Dino = "Crystal Cave",
+		Circus = "Magma Forge",
+		Spooky = "Haunted Grave",
+		Volcano = "Storm Peaks",
+		Sakura = "Toxic Wasteland",
+		["Robot City"] = "Neon City",
+		Kingdom = "Sky Islands",
+		Myth = "Lost Temple",
+		["Alien Planet"] = "Deep Space",
+	}
+	local buckets = {}
+	for i = 1, #StaticScopeAreas do
+		buckets[i] = {}
+	end
+	local creatures = loadSharedModule("Creatures")
+	local list = nil
+	if creatures ~= nil and typeof(creatures.index) == "function" then
+		local okList, res = pcall(creatures.index)
+		if okList and typeof(res) == "table" then
+			list = res
+		end
+	end
+	if list == nil then
+		local animalIndex = loadSharedModule("AnimalIndex")
+		if animalIndex ~= nil and typeof(animalIndex.stages) == "function" then
+			local okSt, sts = pcall(animalIndex.stages, false)
+			if okSt and typeof(sts) == "table" then
+				list = {}
+				for _, st in ipairs(sts) do
+					if typeof(st) == "table" and typeof(st.Animals) == "table" then
+						for _, a in ipairs(st.Animals) do
+							table.insert(list, a)
+						end
+					end
+				end
+			end
+		end
+	end
+	if list == nil then
+		return nil, stageNames
+	end
+	for _, animal in ipairs(list) do
+		if typeof(animal) == "table" and typeof(animal.name) == "string" and typeof(animal.stage) == "string" then
+			if animal.tier ~= "Mystery" and animal.tier ~= "Scaled" and not adminStages[animal.stage] then
+				local mapped = oldToNew[animal.stage] or animal.stage
+				local idx = stageIndexByLower[string.lower(mapped)] or stageIndexByLower[string.lower(animal.stage)]
+				if idx ~= nil then
+					table.insert(buckets[idx], animal)
+				end
+			end
+		end
+	end
+	return buckets, stageNames
+end
+
+refreshIndexPlan = function(applyArea)
+	local buckets, stageNames = readCreaturesByStage()
+	if buckets == nil then
+		setIndexStatus("Creatures unavailable")
 		return false
 	end
-	local okStages, stages = pcall(animalIndex.stages, false)
-	local okUnlocked, unlocked = pcall(animalIndex.unlocked, LocalPlayer)
-	if not okStages or typeof(stages) ~= "table" or not okUnlocked or typeof(unlocked) ~= "table" then
-		setIndexStatus("Syncing...")
-		return false
-	end
+	local unlocked = readUnlockedAnimalsAttr()
 	local scopeReach = loadSharedModule("ScopeReach")
 	local pts = math.max(tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0, 0)
 	local thresholds = (scopeReach ~= nil and typeof(scopeReach.StageRange) == "table" and #scopeReach.StageRange > 0) and scopeReach.StageRange or nil
@@ -2848,43 +2974,41 @@ local function refreshIndexPlan(applyArea)
 	local nextAreaIdx = 0
 	local nextAreaName = ""
 	local nextAreaLeft = 0
-	local nextUnindexed = {}
-	local nextUnindexedWords = {}
-	for _, st in ipairs(stages) do
-		if typeof(st) == "table" and typeof(st.Animals) == "table" and typeof(st.Name) == "string" then
-			local stageMissing = {}
-			local stageMissingWords = {}
-			local stageLeft = 0
-			local stageTotal = 0
-			for _, animal in ipairs(st.Animals) do
-				if typeof(animal) == "table" and typeof(animal.name) == "string" then
-					local okH, isHunted = pcall(animalIndex.hunted, animal)
-					if okH and isHunted == true then
-						stageTotal = stageTotal + 1
-						totalAnimals = totalAnimals + 1
-						if unlocked[animal.name] then
-							totalUnlocked = totalUnlocked + 1
-						else
-							stageLeft = stageLeft + 1
-							stageMissing[animal.name] = true
-							local upperWord = string.upper(string.gsub(animal.name, "[^A-Za-z]", ""))
-							if upperWord ~= "" then
-								stageMissingWords[upperWord] = true
-							end
-						end
-					end
+	local allUnindexed = {}
+	local nextMissingTiers = {}
+	local nextMissingPreview = ""
+	for i = 1, #buckets do
+		local animals = buckets[i]
+		local stageLeft = 0
+		local stageMissingTiers = {}
+		local stageMissingNames = {}
+		for _, animal in ipairs(animals) do
+			totalAnimals = totalAnimals + 1
+			if unlocked[animal.name] then
+				totalUnlocked = totalUnlocked + 1
+			else
+				allUnindexed[animal.name] = true
+				stageLeft = stageLeft + 1
+				if typeof(animal.tier) == "string" and animal.tier ~= "" then
+					stageMissingTiers[animal.tier] = true
+				end
+				if #stageMissingNames < 2 then
+					local shownName = (typeof(animal.shown) == "string" and animal.shown ~= "") and animal.shown or animal.name
+					table.insert(stageMissingNames, shownName)
 				end
 			end
-			if stageTotal > 0 and stageLeft > 0 and nextAreaIdx == 0 then
-				local areaIdx, displayName = resolveScopeAreaIndexByName(animalIndex, st.Name)
-				if areaIdx ~= nil and areaIdx <= lastOpen then
-					local needPts = (thresholds ~= nil and isFiniteNumber(thresholds[areaIdx])) and thresholds[areaIdx] or ((StaticScopeAreas[areaIdx] ~= nil and StaticScopeAreas[areaIdx][1]) or 0)
-					if pts >= needPts then
-						nextAreaIdx = areaIdx
-						nextAreaName = displayName or st.Name
-						nextAreaLeft = stageLeft
-						nextUnindexed = stageMissing
-						nextUnindexedWords = stageMissingWords
+		end
+		if stageLeft > 0 and nextAreaIdx == 0 and i <= lastOpen then
+			local needPts = (thresholds ~= nil and isFiniteNumber(thresholds[i])) and thresholds[i] or ((StaticScopeAreas[i] ~= nil and StaticScopeAreas[i][1]) or 0)
+			if pts >= needPts then
+				nextAreaIdx = i
+				nextAreaName = stageNames[i] or ("Stage " .. tostring(i))
+				nextAreaLeft = stageLeft
+				nextMissingTiers = stageMissingTiers
+				if #stageMissingNames > 0 then
+					nextMissingPreview = table.concat(stageMissingNames, ", ")
+					if stageLeft > #stageMissingNames then
+						nextMissingPreview = nextMissingPreview .. "+"
 					end
 				end
 			end
@@ -2892,20 +3016,22 @@ local function refreshIndexPlan(applyArea)
 	end
 	Runtime.IndexTotalUnlocked = totalUnlocked
 	Runtime.IndexTotalAnimals = totalAnimals
-	Runtime.IndexUnindexed = nextUnindexed
-	Runtime.IndexUnindexedWords = nextUnindexedWords
+	Runtime.IndexUnindexed = allUnindexed
+	Runtime.IndexMissingTiers = nextMissingTiers
+	Runtime.IndexMissingPreview = nextMissingPreview
 	if nextAreaIdx > 0 then
 		local areaChanged = Runtime.IndexAreaIdx ~= nextAreaIdx
 		Runtime.IndexAreaIdx = nextAreaIdx
 		Runtime.IndexAreaName = nextAreaName
 		Runtime.IndexAreaLeft = nextAreaLeft
 		Runtime.IndexCompleteNotified = false
-		if applyArea and State.AutoCompleteIndex then
+		if applyArea and State.AutoCompleteIndex and not isEventHuntOverrideActive() then
 			local wasActive = Runtime.IndexActive
 			Runtime.IndexActive = true
 			if areaChanged or not wasActive then
 				local targetChoice = tostring(nextAreaIdx) .. ". " .. nextAreaName
 				State.ScopeArea = targetChoice
+				Runtime.LastScopeUseAt = 0
 				applyScopeArea(targetChoice)
 			end
 			if not wasActive then
@@ -2913,7 +3039,11 @@ local function refreshIndexPlan(applyArea)
 				startAutoHuntLoop()
 			end
 		end
-		setIndexStatus(string.format("%d/%d | %d. %s (%d left)", totalUnlocked, totalAnimals, nextAreaIdx, nextAreaName, nextAreaLeft))
+		if nextMissingPreview ~= "" then
+			setIndexStatus(string.format("%d/%d | %d. %s (%d: %s)", totalUnlocked, totalAnimals, nextAreaIdx, nextAreaName, nextAreaLeft, nextMissingPreview))
+		else
+			setIndexStatus(string.format("%d/%d | %d. %s (%d left)", totalUnlocked, totalAnimals, nextAreaIdx, nextAreaName, nextAreaLeft))
+		end
 		return true
 	end
 	Runtime.IndexAreaIdx = 0
@@ -2958,7 +3088,8 @@ local function startAutoIndexLoop()
 		Runtime.IndexAreaLeft = 0
 		Runtime.IndexCompleteNotified = false
 		table.clear(Runtime.IndexUnindexed)
-		table.clear(Runtime.IndexUnindexedWords)
+		table.clear(Runtime.IndexMissingTiers)
+		Runtime.IndexMissingPreview = ""
 		refreshIndexPlan(false)
 		if wasActive then
 			if State.AutoCycle then
@@ -3352,14 +3483,17 @@ local function resetAllDefaults()
 	Runtime.CycleHuntActive = false
 	Runtime.EventHuntActive = false
 	Runtime.ActiveEventName = ""
+	Runtime.PrevScopeAreaBeforeEvent = ""
 	Runtime.LastEventCheckAt = 0
+	Runtime.LastMutationText = ""
 	Runtime.IndexActive = false
 	Runtime.IndexAreaIdx = 0
 	Runtime.IndexAreaName = ""
 	Runtime.IndexAreaLeft = 0
 	Runtime.IndexCompleteNotified = false
 	table.clear(Runtime.IndexUnindexed)
-	table.clear(Runtime.IndexUnindexedWords)
+	table.clear(Runtime.IndexMissingTiers)
+	Runtime.IndexMissingPreview = ""
 	Runtime.Status.Cycle = ""
 	Runtime.Status.Train = ""
 	Runtime.Status.Hunt = ""
@@ -3386,6 +3520,7 @@ local function resetAllDefaults()
 	safeSetElement(el.MinRarity, { Defaults.MinRarity })
 	safeSetElement(el.MinSize, { Defaults.MinSize })
 	safeSetElement(el.SelectedMutations, {})
+	setMutationSelectedLabel()
 	safeSetElement(el.AutoCompleteIndex, Defaults.AutoCompleteIndex)
 	safeSetElement(el.AutoEquipBest, Defaults.AutoEquipBest)
 	safeSetElement(el.AutoKeyboard, Defaults.AutoKeyboard)
@@ -3461,7 +3596,9 @@ local function cleanup()
 	Runtime.CycleHuntActive = false
 	Runtime.EventHuntActive = false
 	Runtime.ActiveEventName = ""
+	Runtime.PrevScopeAreaBeforeEvent = ""
 	Runtime.LastEventCheckAt = 0
+	Runtime.LastMutationText = ""
 	Runtime.EventCheckRunning = false
 	Runtime.IndexGen = Runtime.IndexGen + 1
 	Runtime.IndexActive = false
@@ -3470,7 +3607,8 @@ local function cleanup()
 	Runtime.IndexAreaLeft = 0
 	Runtime.IndexCompleteNotified = false
 	table.clear(Runtime.IndexUnindexed)
-	table.clear(Runtime.IndexUnindexedWords)
+	table.clear(Runtime.IndexMissingTiers)
+	Runtime.IndexMissingPreview = ""
 	Runtime.TypeStuckSince = 0
 	Runtime.InputOwner = "none"
 	clearInFlight()
@@ -3724,8 +3862,11 @@ Runtime.Elements.SelectedMutations = HuntTab:CreateDropdown({
 			return
 		end
 		State.SelectedMutations = validateMultiChoice(option, MutationChoices)
+		setMutationSelectedLabel()
 	end),
 })
+
+Runtime.Elements.MutationsLabel = HuntTab:CreateLabel("Selected: All")
 
 IndexTab:CreateSection("Index Completion")
 Runtime.Elements.IndexStatusLabel = IndexTab:CreateLabel("Index: Waiting for sync...")
@@ -3973,7 +4114,10 @@ task.spawn(function()
 	end
 end)
 task.spawn(function()
-	refreshIndexPlan(false)
+	local ok, err = pcall(refreshIndexPlan, false)
+	if not ok then
+		setIndexStatus("Err: " .. string.sub(tostring(err), 1, 40))
+	end
 end)
 task.spawn(function()
 	local refreshed = buildScopeAreaList()
