@@ -234,6 +234,7 @@ local Runtime = {
 	ClientFailAt = {},
 	Remotes = {},
 	RemoteFailAt = {},
+	RemoteMissingUntil = {},
 	PendingIds = {},
 	SkipIds = {},
 	TypeSkipWords = {},
@@ -710,11 +711,17 @@ local function getRemote(name, expectedClass)
 	if cached ~= nil and cached.Parent ~= nil and cached:IsA(expectedClass or "RemoteEvent") then
 		return cached
 	end
+	local now = os.clock()
+	local missUntil = Runtime.RemoteMissingUntil[name]
+	if missUntil ~= nil and now < missUntil then
+		return nil
+	end
 	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 	if remotes == nil then
 		remotes = ReplicatedStorage:WaitForChild("Remotes", 1)
 	end
 	if remotes == nil then
+		Runtime.RemoteMissingUntil[name] = now + 5
 		return nil
 	end
 	local inst = remotes:FindFirstChild(name)
@@ -722,9 +729,11 @@ local function getRemote(name, expectedClass)
 		inst = remotes:WaitForChild(name, 1)
 	end
 	if inst ~= nil and inst:IsA(expectedClass or "RemoteEvent") then
+		Runtime.RemoteMissingUntil[name] = nil
 		Runtime.Remotes[name] = inst
 		return inst
 	end
+	Runtime.RemoteMissingUntil[name] = now + 5
 	return nil
 end
 
@@ -957,7 +966,8 @@ local function getOwnAfkZoneGeometry()
 	local cached = Runtime.AfkZoneCache
 	if cached ~= nil and cached.station ~= nil and cached.station.Parent ~= nil then
 		local curLvl = cached.station:GetAttribute("Level")
-		if curLvl == cached.level then
+		local curOrigin = cached.station:GetAttribute("Origin")
+		if curLvl == cached.level and curOrigin == cached.originCF then
 			return cached.station, cached.zonePos, cached.zoneRadius, cached.originCF, curLvl
 		end
 	end
@@ -1095,15 +1105,15 @@ local function tryExitSeat(hum)
 		return true
 	end
 	if isAfkSessionActive() then
-		return true
+		return false
 	end
 	if isTrainPhaseActive() and isNearOwnAfkStation(25) then
-		return true
+		return false
 	end
 	local seatPart = hum.SeatPart
 	local stations = workspace:FindFirstChild("AfkStations")
 	if seatPart ~= nil and stations ~= nil and seatPart:IsDescendantOf(stations) then
-		return true
+		return false
 	end
 	local now = os.clock()
 	if now - Runtime.SeatExitAt < 0.75 then
@@ -1667,13 +1677,17 @@ local function startAutoTrainLoop(isCyclePhase)
 		setStatusField("Train", "")
 		return
 	end
+	if isEventHuntOverrideActive() or isIndexHuntOverrideActive() then
+		setStatusField("Train", "")
+		return
+	end
 	stopHuntAndTypeLoops()
 	Runtime.TrainTask = task.spawn(function()
 		local function valid()
 			if Runtime.Unloaded or myGen ~= Runtime.TrainGen then
 				return false
 			end
-			if isEventHuntOverrideActive() then
+			if isEventHuntOverrideActive() or isIndexHuntOverrideActive() then
 				return false
 			end
 			if isCyclePhase then
@@ -2270,10 +2284,28 @@ local function submitWordToTypeHunt(myGen, gui, lens, box, word)
 		return true, autoEnter and "autoenter" or "accepted"
 	end
 	if box.TextEditable then
-		local ok = pcall(function()
+		if box:IsFocused() then
+			local ok = pcall(function()
+				box:ReleaseFocus(true)
+			end)
+			return ok, ok and "releasefocus" or "releasefocus failed"
+		end
+		if typeof(firesignal) == "function" then
+			local ok = pcall(firesignal, box.FocusLost, true)
+			if ok then
+				return true, "firesignal"
+			end
+		end
+		local okCap = pcall(function()
+			box:CaptureFocus()
+			task.wait(0.02)
+			if box.Text ~= cleanWord then
+				box.Text = cleanWord
+				task.wait(0.02)
+			end
 			box:ReleaseFocus(true)
 		end)
-		return ok, ok and "releasefocus" or "releasefocus failed"
+		return okCap, okCap and "capture_release" or "capture_release failed"
 	end
 	if typeof(firesignal) == "function" then
 		local ok = pcall(firesignal, box.FocusLost, true)
@@ -2527,11 +2559,11 @@ local function startAutoCycleLoop()
 		Runtime.CycleTrainActive = false
 		Runtime.CycleHuntActive = false
 		setStatusField("Cycle", "")
-		if State.AutoTrain and not isEventHuntOverrideActive() then
+		if State.AutoTrain and not isEventHuntOverrideActive() and not isIndexHuntOverrideActive() then
 			startAutoTrainLoop(false)
 			return
 		end
-		if not State.AutoTrain and not isEventHuntOverrideActive() then
+		if not State.AutoTrain and not isEventHuntOverrideActive() and not isIndexHuntOverrideActive() then
 			stopAutoTrainSession(true)
 		end
 		startAutoHuntLoop()
@@ -2541,9 +2573,17 @@ local function startAutoCycleLoop()
 		local function cycleValid()
 			return not Runtime.Unloaded and myGen == Runtime.CycleGen and State.AutoCycle
 		end
+		local function cyclePhaseValid()
+			return cycleValid() and not isEventHuntOverrideActive() and not isIndexHuntOverrideActive()
+		end
 		while cycleValid() do
 			if isEventHuntOverrideActive() then
 				setStatusField("Cycle", "Event: " .. (Runtime.ActiveEventName ~= "" and Runtime.ActiveEventName or "Event"))
+				task.wait(0.5)
+				continue
+			end
+			if isIndexHuntOverrideActive() then
+				setStatusField("Cycle", "Index: " .. (Runtime.IndexAreaName ~= "" and Runtime.IndexAreaName or "Active"))
 				task.wait(0.5)
 				continue
 			end
@@ -2554,7 +2594,7 @@ local function startAutoCycleLoop()
 			stopHuntAndTypeLoops()
 			startAutoTrainLoop(true)
 			local enterDeadline = os.clock() + 30
-			while cycleValid() and not isAfkSessionActive() and os.clock() < enterDeadline do
+			while cyclePhaseValid() and not isAfkSessionActive() and os.clock() < enterDeadline do
 				if LocalPlayer:GetAttribute("TypingHunt") then
 					setStatusField("Cycle", "Cycle Train | Exiting hunt")
 				else
@@ -2567,12 +2607,16 @@ local function startAutoCycleLoop()
 				end
 				task.wait(0.3)
 			end
-			if not cycleValid() then
-				break
+			if not cyclePhaseValid() then
+				Runtime.CycleTrainActive = false
+				if not cycleValid() then
+					break
+				end
+				continue
 			end
 			local trainStart = os.clock()
 			local trainEnd = trainStart + trainTarget
-			while cycleValid() and os.clock() < trainEnd do
+			while cyclePhaseValid() and os.clock() < trainEnd do
 				local elapsed = math.min(trainTarget, math.max(0, math.floor(os.clock() - trainStart)))
 				if isAfkSessionActive() then
 					setStatusField("Cycle", string.format("Cycle Train %ds/%ds | 2x: %d", elapsed, trainTarget, Runtime.BoostClickCount))
@@ -2583,36 +2627,47 @@ local function startAutoCycleLoop()
 			end
 			Runtime.CycleTrainActive = false
 			stopAutoTrainSession(true)
-			if not cycleValid() then
-				break
+			if not cyclePhaseValid() then
+				if not cycleValid() then
+					break
+				end
+				continue
 			end
 			setStatusField("Cycle", "Cycle Hunt | Leaving desk")
-			ensureLeftAfk(cycleValid, 4)
-			if not cycleValid() then
-				break
+			ensureLeftAfk(cyclePhaseValid, 4)
+			if not cyclePhaseValid() then
+				if not cycleValid() then
+					break
+				end
+				continue
 			end
 			local _, _, cHrp = getCharacterParts()
 			local cScope = cHrp and getNearestScopeLine(cHrp.Position) or nil
-			walkOutOfOwnAfkZone(cycleValid, cScope)
-			if not cycleValid() then
-				break
+			walkOutOfOwnAfkZone(cyclePhaseValid, cScope)
+			if not cyclePhaseValid() then
+				if not cycleValid() then
+					break
+				end
+				continue
 			end
 			Runtime.CycleHuntActive = true
 			startAutoHuntLoop()
 			local huntStart = os.clock()
 			local huntEnd = huntStart + huntTarget
-			while cycleValid() and os.clock() < huntEnd do
+			while cyclePhaseValid() and os.clock() < huntEnd do
 				local elapsed = math.min(huntTarget, math.max(0, math.floor(os.clock() - huntStart)))
 				setStatusField("Cycle", string.format("Cycle Hunt %ds/%ds | %s | Caught: %d", elapsed, huntTarget, rarityTag(), Runtime.CaughtCount))
 				task.wait(0.3)
 			end
 			Runtime.CycleHuntActive = false
-			stopHuntAndTypeLoops()
+			if cyclePhaseValid() then
+				stopHuntAndTypeLoops()
+			end
 		end
 		Runtime.CycleTrainActive = false
 		Runtime.CycleHuntActive = false
 		setStatusField("Cycle", "")
-		if not State.AutoTrain and not isEventHuntOverrideActive() then
+		if not State.AutoTrain and not isEventHuntOverrideActive() and not isIndexHuntOverrideActive() then
 			stopAutoTrainSession(true)
 		end
 		if myGen == Runtime.CycleGen then
@@ -2628,8 +2683,12 @@ local function restoreAfterEvent()
 		State.ScopeArea = prev
 		setScopeAreaDropdownUi(prev)
 		if typeof(applyScopeArea) == "function" then
+			Runtime.LastScopeUseAt = 0
 			applyScopeArea(prev)
 		end
+	end
+	if State.AutoCompleteIndex and typeof(refreshIndexPlan) == "function" then
+		pcall(refreshIndexPlan, true)
 	end
 	if isIndexHuntOverrideActive() then
 		startAutoHuntLoop()
@@ -3145,8 +3204,8 @@ refreshIndexPlan = function(applyArea)
 		if applyArea and State.AutoCompleteIndex and not isEventHuntOverrideActive() then
 			local wasActive = Runtime.IndexActive
 			Runtime.IndexActive = true
-			if areaChanged or not wasActive then
-				local targetChoice = tostring(nextAreaIdx) .. ". " .. nextAreaName
+			local targetChoice = tostring(nextAreaIdx) .. ". " .. nextAreaName
+			if areaChanged or not wasActive or State.ScopeArea ~= targetChoice then
 				State.ScopeArea = targetChoice
 				setScopeAreaDropdownUi(targetChoice)
 				Runtime.LastScopeUseAt = 0
@@ -3253,8 +3312,8 @@ local function bindExtraListeners()
 			end
 		end)
 		table.insert(Runtime.Connections, offConn)
+		Runtime.ExtraListenersBound = true
 	end
-	Runtime.ExtraListenersBound = true
 end
 
 local function tryClaimFreeChest()
@@ -3867,6 +3926,7 @@ local function cleanup()
 	Runtime.ClickedTaps = setmetatable({}, { __mode = "k" })
 	table.clear(Runtime.Remotes)
 	table.clear(Runtime.RemoteFailAt)
+	table.clear(Runtime.RemoteMissingUntil)
 	table.clear(Runtime.SharedCache)
 	table.clear(Runtime.SharedFailAt)
 	table.clear(Runtime.ClientCache)
@@ -3978,17 +4038,21 @@ Runtime.Elements.AutoTrain = HuntTab:CreateToggle({
 		end
 		State.AutoTrain = value == true
 		if State.AutoTrain then
-			if State.AutoCycle then
+			local wasCycle = State.AutoCycle
+			if wasCycle then
 				State.AutoCycle = false
 				setElementMuted(Runtime.Elements.AutoCycle, false)
-				task.spawn(startAutoCycleLoop)
 			end
 			if State.AutoHunt then
 				State.AutoHunt = false
 				setElementMuted(Runtime.Elements.AutoHunt, false)
 			end
 			task.spawn(function()
-				startAutoTrainLoop(false)
+				if wasCycle then
+					startAutoCycleLoop()
+				else
+					startAutoTrainLoop(false)
+				end
 			end)
 		elseif not Runtime.CycleTrainActive then
 			task.spawn(function()
@@ -4009,18 +4073,22 @@ Runtime.Elements.AutoHunt = HuntTab:CreateToggle({
 		end
 		State.AutoHunt = value == true
 		if State.AutoHunt then
-			if State.AutoCycle then
+			local wasCycle = State.AutoCycle
+			if wasCycle then
 				State.AutoCycle = false
 				setElementMuted(Runtime.Elements.AutoCycle, false)
-				task.spawn(startAutoCycleLoop)
 			end
 			if State.AutoTrain then
 				State.AutoTrain = false
 				setElementMuted(Runtime.Elements.AutoTrain, false)
 			end
 			task.spawn(function()
-				stopAutoTrainSession(true)
-				startAutoHuntLoop()
+				if wasCycle then
+					startAutoCycleLoop()
+				else
+					stopAutoTrainSession(true)
+					startAutoHuntLoop()
+				end
 			end)
 		else
 			task.spawn(startAutoHuntLoop)
@@ -4382,8 +4450,9 @@ end
 
 startStatusRenderer()
 task.spawn(requestPetSync)
-task.spawn(function()
+do
 	local liveTiers = getLiveMinRarityChoices()
+	MinRarityChoices = liveTiers
 	local minDrop = Runtime.Elements.MinRarity
 	if minDrop ~= nil and typeof(minDrop.Refresh) == "function" and not Runtime.Unloaded then
 		withExecIdentity(function()
@@ -4391,6 +4460,7 @@ task.spawn(function()
 		end)
 	end
 	local liveSizes = getLiveMinSizeChoices()
+	MinSizeChoices = liveSizes
 	local sizeDrop = Runtime.Elements.MinSize
 	if sizeDrop ~= nil and typeof(sizeDrop.Refresh) == "function" and not Runtime.Unloaded then
 		withExecIdentity(function()
@@ -4398,13 +4468,21 @@ task.spawn(function()
 		end)
 	end
 	local liveMuts = getLiveMutationChoices()
+	MutationChoices = liveMuts
 	local mutDrop = Runtime.Elements.SelectedMutations
 	if mutDrop ~= nil and typeof(mutDrop.Refresh) == "function" and not Runtime.Unloaded then
 		withExecIdentity(function()
 			mutDrop:Refresh(liveMuts)
 		end)
 	end
-end)
+	local refreshed = buildScopeAreaList()
+	local scopeDrop = Runtime.Elements.ScopeArea
+	if scopeDrop ~= nil and typeof(scopeDrop.Refresh) == "function" and not Runtime.Unloaded then
+		withExecIdentity(function()
+			scopeDrop:Refresh(refreshed)
+		end)
+	end
+end
 task.spawn(function()
 	local ok, err = pcall(refreshIndexPlan, false)
 	if not ok then
@@ -4412,15 +4490,6 @@ task.spawn(function()
 	end
 	if typeof(updateQuestStatusLabel) == "function" then
 		pcall(updateQuestStatusLabel)
-	end
-end)
-task.spawn(function()
-	local refreshed = buildScopeAreaList()
-	local drop = Runtime.Elements.ScopeArea
-	if drop ~= nil and typeof(drop.Refresh) == "function" and not Runtime.Unloaded then
-		withExecIdentity(function()
-			drop:Refresh(refreshed)
-		end)
 	end
 end)
 
