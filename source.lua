@@ -50,6 +50,37 @@ for _, tierName in ipairs(TierChoices) do
 	table.insert(MinRarityChoices, tierName)
 end
 
+local StaticSizeChoices = {
+	{ 1, "Normal" },
+	{ 2, "Big" },
+	{ 3, "Large" },
+	{ 5, "Huge" },
+	{ 10, "Massive" },
+	{ 20, "Gigantic" },
+	{ 30, "Colossal" },
+	{ 40, "Titanic" },
+}
+
+local MinSizeChoices = { "Any" }
+local SizeRankMap = {}
+for i, entry in ipairs(StaticSizeChoices) do
+	table.insert(MinSizeChoices, entry[2])
+	SizeRankMap[entry[2]] = entry[1]
+end
+
+local StaticMutationChoices = {
+	"None",
+	"Silver",
+	"Gold",
+	"Ruby",
+	"Rainbow",
+}
+
+local MutationChoices = {}
+for _, mutName in ipairs(StaticMutationChoices) do
+	table.insert(MutationChoices, mutName)
+end
+
 local StaticScopeAreas = {
 	{ 0, "Farm" },
 	{ 25, "Ancient Forest" },
@@ -85,12 +116,15 @@ local Defaults = {
 	HuntSecs = 60,
 	AutoTrain = false,
 	AutoHunt = false,
+	AutoHuntEvent = false,
 	MinRarity = "Any",
+	MinSize = "Any",
+	SelectedMutations = {},
+	AutoCompleteIndex = false,
 	AutoEquipBest = false,
 	AutoKeyboard = false,
 	AutoPenUpgrade = false,
 	AutoDeskUpgrade = false,
-	AutoClaimTrails = false,
 	AutoOfflineClaim = false,
 	AutoFreeChest = false,
 	LuckySwitch = false,
@@ -104,12 +138,15 @@ local State = {
 	HuntSecs = Defaults.HuntSecs,
 	AutoTrain = Defaults.AutoTrain,
 	AutoHunt = Defaults.AutoHunt,
+	AutoHuntEvent = Defaults.AutoHuntEvent,
 	MinRarity = Defaults.MinRarity,
+	MinSize = Defaults.MinSize,
+	SelectedMutations = {},
+	AutoCompleteIndex = Defaults.AutoCompleteIndex,
 	AutoEquipBest = Defaults.AutoEquipBest,
 	AutoKeyboard = Defaults.AutoKeyboard,
 	AutoPenUpgrade = Defaults.AutoPenUpgrade,
 	AutoDeskUpgrade = Defaults.AutoDeskUpgrade,
-	AutoClaimTrails = Defaults.AutoClaimTrails,
 	AutoOfflineClaim = Defaults.AutoOfflineClaim,
 	AutoFreeChest = Defaults.AutoFreeChest,
 	LuckySwitch = Defaults.LuckySwitch,
@@ -124,6 +161,23 @@ local Runtime = {
 	Walking = false,
 	CycleTrainActive = false,
 	CycleHuntActive = false,
+	EventHuntActive = false,
+	ActiveEventName = "",
+	LastEventCheckAt = 0,
+	EventCheckRunning = false,
+	IndexGen = 0,
+	IndexTask = nil,
+	IndexActive = false,
+	IndexAreaIdx = 0,
+	IndexAreaName = "",
+	IndexAreaLeft = 0,
+	IndexTotalUnlocked = 0,
+	IndexTotalAnimals = 0,
+	IndexUnindexed = {},
+	IndexUnindexedWords = {},
+	IndexCompleteNotified = false,
+	LastIndexStatus = "",
+	LastIndexCheckAt = 0,
 	CycleGen = 0,
 	TrainGen = 0,
 	HuntGen = 0,
@@ -187,7 +241,6 @@ local Runtime = {
 	EquipNextIn = 0,
 	LastPenUpgradeAt = 0,
 	LastDeskUpgradeAt = 0,
-	LastTrailClaimAt = 0,
 	Rayfield = nil,
 	Elements = {},
 }
@@ -253,19 +306,85 @@ local function setStatusField(field, text)
 	end
 end
 
-local function rarityTag()
-	if State.MinRarity == "Any" then
-		return "All"
+local function validateMultiChoice(raw, allowed)
+	local selected = {}
+	local allowedMap = {}
+	for _, opt in ipairs(allowed) do
+		allowedMap[opt] = true
 	end
-	return State.MinRarity .. "+"
+	if typeof(raw) == "table" then
+		for _, v in ipairs(raw) do
+			if typeof(v) == "string" and allowedMap[v] then
+				selected[v] = true
+			end
+		end
+	elseif typeof(raw) == "string" and allowedMap[raw] then
+		selected[raw] = true
+	end
+	return selected
+end
+
+local function hasSelectedMutations()
+	for _ in pairs(State.SelectedMutations) do
+		return true
+	end
+	return false
+end
+
+local function formatSelectedMutations()
+	local out = {}
+	for _, name in ipairs(MutationChoices) do
+		if State.SelectedMutations[name] then
+			table.insert(out, name)
+		end
+	end
+	return table.concat(out, ",")
+end
+
+local TypeIgnoreWords = {
+	LIVE = true,
+	CONNECTED = true,
+	TYPE = true,
+	LEAVE = true,
+	ENTER = true,
+	SEARCHING = true,
+}
+
+local function isEventHuntOverrideActive()
+	return State.AutoHuntEvent == true and Runtime.EventHuntActive == true
+end
+
+local function isIndexHuntOverrideActive()
+	return State.AutoCompleteIndex == true and Runtime.IndexActive == true
 end
 
 local function isTrainPhaseActive()
+	if isEventHuntOverrideActive() or isIndexHuntOverrideActive() then
+		return false
+	end
 	return State.AutoTrain or Runtime.CycleTrainActive
 end
 
 local function isHuntActive()
+	if isEventHuntOverrideActive() or isIndexHuntOverrideActive() then
+		return true
+	end
 	return (State.AutoHunt or Runtime.CycleHuntActive) and not isTrainPhaseActive()
+end
+
+local function rarityTag()
+	if isIndexHuntOverrideActive() then
+		local areaTxt = Runtime.IndexAreaName ~= "" and Runtime.IndexAreaName or "Index"
+		return string.format("IDX %s (%d left)", areaTxt, Runtime.IndexAreaLeft)
+	end
+	local parts = { State.MinRarity == "Any" and "All" or (State.MinRarity .. "+") }
+	if State.MinSize ~= "Any" then
+		table.insert(parts, State.MinSize .. "+")
+	end
+	if hasSelectedMutations() then
+		table.insert(parts, formatSelectedMutations())
+	end
+	return table.concat(parts, " ")
 end
 
 local function safeSetLabel(labelHandle, text, cacheKey)
@@ -288,6 +407,10 @@ end
 
 local function setPetStatus(text)
 	safeSetLabel(Runtime.Elements.PetStatusLabel, "Pets: " .. text, "LastPetStatus")
+end
+
+local function setIndexStatus(text)
+	safeSetLabel(Runtime.Elements.IndexStatusLabel, "Index: " .. text, "LastIndexStatus")
 end
 
 local function formatShortNumber(n)
@@ -313,6 +436,16 @@ local function setResetStatus(text)
 end
 
 local function composeStatusText()
+	if isEventHuntOverrideActive() then
+		local evName = Runtime.ActiveEventName ~= "" and Runtime.ActiveEventName or "Event"
+		if LocalPlayer:GetAttribute("TypingHunt") and Runtime.Status.Type ~= "" then
+			return "[" .. evName .. "] " .. Runtime.Status.Type
+		end
+		if Runtime.Status.Hunt ~= "" then
+			return "[" .. evName .. "] " .. Runtime.Status.Hunt
+		end
+		return "[" .. evName .. "] Hunting | " .. rarityTag() .. " | Caught: " .. tostring(Runtime.CaughtCount)
+	end
 	if State.AutoCycle and Runtime.Status.Cycle ~= "" then
 		return Runtime.Status.Cycle
 	end
@@ -367,6 +500,8 @@ local function cancelThread(handle)
 	end
 end
 
+local syncEventHuntState = nil
+
 local function startStatusRenderer()
 	Runtime.StatusGen = Runtime.StatusGen + 1
 	local myGen = Runtime.StatusGen
@@ -377,6 +512,11 @@ local function startStatusRenderer()
 	end
 	Runtime.StatusTask = task.spawn(function()
 		while not Runtime.Unloaded and myGen == Runtime.StatusGen do
+			local now = os.clock()
+			if State.AutoHuntEvent and now - Runtime.LastEventCheckAt >= 1.5 and typeof(syncEventHuntState) == "function" then
+				Runtime.LastEventCheckAt = now
+				task.spawn(syncEventHuntState)
+			end
 			local composed = "Status: " .. composeStatusText()
 			safeSetLabel(Runtime.Elements.StatusLabel, composed, "LastRenderedStatus")
 			task.wait(0.3)
@@ -541,6 +681,36 @@ local function meetsMinRarity(eggs, tier)
 	return isFiniteNumber(rank) and isFiniteNumber(minRank) and rank >= minRank
 end
 
+local function meetsMinSize(luck, sizeVal)
+	if State.MinSize == "Any" or State.MinSize == "Normal" then
+		return true
+	end
+	local minMult = SizeRankMap[State.MinSize]
+	if luck ~= nil and typeof(luck.Sizes) == "table" then
+		for _, entry in ipairs(luck.Sizes) do
+			if typeof(entry) == "table" and entry[3] == State.MinSize and isFiniteNumber(entry[1]) then
+				minMult = entry[1]
+				break
+			end
+		end
+	end
+	if not isFiniteNumber(minMult) then
+		return false
+	end
+	local numSize = isFiniteNumber(sizeVal) and sizeVal or 1
+	return numSize >= (minMult - 0.001)
+end
+
+local function meetsSelectedMutations(mutVal)
+	if not hasSelectedMutations() then
+		return true
+	end
+	if mutVal == nil or mutVal == "" or mutVal == "None" then
+		return State.SelectedMutations["None"] == true
+	end
+	return State.SelectedMutations[mutVal] == true
+end
+
 local function trySkipCutscene()
 	if Runtime.Unloaded then
 		return false
@@ -648,6 +818,38 @@ local function isWorldEventActive()
 		end
 	end
 	return ReplicatedStorage:GetAttribute(getWorldEventAttrName()) == true
+end
+
+local function getActiveWeatherEvent()
+	if isWorldEventActive() then
+		return nil
+	end
+	local weather = loadSharedModule("Weather")
+	if weather ~= nil and typeof(weather.current) == "function" then
+		local ok, cur = pcall(weather.current)
+		if ok and typeof(cur) == "table" and typeof(cur.Name) == "string" and cur.Name ~= "" then
+			return cur
+		end
+		if ok and cur == nil then
+			return nil
+		end
+	end
+	local overrideName = ReplicatedStorage:GetAttribute("WeatherOverride")
+	local overrideUntil = ReplicatedStorage:GetAttribute("WeatherOverrideUntil")
+	if typeof(overrideName) == "string" and overrideName ~= "" and isFiniteNumber(overrideUntil) then
+		local nowTime = os.time()
+		local clockMod = loadSharedModule("Clock")
+		if clockMod ~= nil and typeof(clockMod.now) == "function" then
+			local okNow, cNow = pcall(clockMod.now)
+			if okNow and isFiniteNumber(cNow) then
+				nowTime = cNow
+			end
+		end
+		if nowTime < overrideUntil then
+			return { Name = overrideName }
+		end
+	end
+	return nil
 end
 
 local function getCharacterParts()
@@ -1290,6 +1492,10 @@ local function isInFlightTimedOut(lensVisible)
 	if inf == nil then
 		return false
 	end
+	if inf.kind == "type" then
+		local limit = (lensVisible == false) and 6.0 or 5.0
+		return (os.clock() - inf.startedAt) >= limit
+	end
 	local limit = (lensVisible == false) and 4.0 or 1.5
 	return (os.clock() - inf.startedAt) >= limit
 end
@@ -1334,6 +1540,9 @@ local function startAutoTrainLoop(isCyclePhase)
 	Runtime.TrainTask = task.spawn(function()
 		local function valid()
 			if Runtime.Unloaded or myGen ~= Runtime.TrainGen then
+				return false
+			end
+			if isEventHuntOverrideActive() then
 				return false
 			end
 			if isCyclePhase then
@@ -1455,6 +1664,8 @@ local function bindHuntListeners()
 		if killerUserId == LocalPlayer.UserId and typeof(animalName) == "string" then
 			Runtime.CaughtCount = Runtime.CaughtCount + 1
 			Runtime.RefusalStreak = 0
+			Runtime.LastSubmittedWord = ""
+			Runtime.LastSubmittedAt = 0
 			task.spawn(trySkipCutscene)
 		end
 	end)
@@ -1466,7 +1677,12 @@ local function bindHuntListeners()
 			Runtime.PendingIds[herdId] = nil
 		end
 		if Runtime.InFlight ~= nil and (herdId == nil or Runtime.InFlight.herdId == nil or Runtime.InFlight.herdId == herdId) then
+			if Runtime.InFlight.kind == "type" and typeof(Runtime.InFlight.word) == "string" and Runtime.InFlight.word ~= "" then
+				Runtime.TypeSkipWords[Runtime.InFlight.word] = os.clock() + 3.0
+			end
 			clearInFlight()
+			Runtime.LastSubmittedWord = ""
+			Runtime.LastSubmittedAt = 0
 		end
 		if typeof(reason) ~= "string" then
 			return
@@ -1563,7 +1779,10 @@ local function findBestTarget()
 				end
 			end
 		end
-		if not meetsMinRarity(eggs, tier) then
+		if not isIndexHuntOverrideActive() and not meetsMinRarity(eggs, tier) then
+			continue
+		end
+		if isIndexHuntOverrideActive() and not Runtime.IndexUnindexed[child.Name] then
 			continue
 		end
 		local hitbox = child:FindFirstChild("Hitbox")
@@ -1588,6 +1807,12 @@ local function findBestTarget()
 		end
 		local sizeVal = child:GetAttribute("Size") or child:GetAttribute("Scale") or 1
 		local mutVal = child:GetAttribute("Mutation")
+		if not isIndexHuntOverrideActive() then
+			local luck = State.MinSize ~= "Any" and loadSharedModule("Luck") or nil
+			if not meetsMinSize(luck, sizeVal) or not meetsSelectedMutations(mutVal) then
+				continue
+			end
+		end
 		local odds = 1
 		if herd ~= nil and typeof(herd.catchOdds) == "function" then
 			local okOdds, o = pcall(herd.catchOdds, child.Name, sizeVal, mutVal)
@@ -1798,14 +2023,6 @@ local function findBestLensWord(lens)
 	local bestIsCurrent = false
 	local bestLen = math.huge
 	local now = os.clock()
-	local ignoreWords = {
-		LIVE = true,
-		CONNECTED = true,
-		TYPE = true,
-		LEAVE = true,
-		ENTER = true,
-		SEARCHING = true,
-	}
 	for _, inst in ipairs(lens:GetDescendants()) do
 		if not inst:IsA("TextLabel") or not isGuiChainVisible(inst, lens) then
 			continue
@@ -1826,7 +2043,7 @@ local function findBestLensWord(lens)
 			continue
 		end
 		local word = string.upper(stripped)
-		if ignoreWords[word] then
+		if TypeIgnoreWords[word] then
 			continue
 		end
 		local len = #word
@@ -1855,7 +2072,10 @@ local function findBestLensWord(lens)
 				end
 			end
 		end
-		if not meetsMinRarity(eggs, tier) then
+		if not isIndexHuntOverrideActive() and not meetsMinRarity(eggs, tier) then
+			continue
+		end
+		if isIndexHuntOverrideActive() and not Runtime.IndexUnindexedWords[word] then
 			continue
 		end
 		local better = false
@@ -1890,18 +2110,29 @@ local function submitWordToTypeHunt(myGen, gui, lens, box, word)
 	if cleanWord == "" then
 		return false, "invalid"
 	end
-	local autoEnter = LocalPlayer:GetAttribute("AutoEnter") == true
-	local setOk = pcall(function()
-		box.Text = cleanWord
-	end)
-	if not setOk then
-		return false, "set failed"
+	local _, _, hrp = getCharacterParts()
+	if hrp ~= nil and hrp.Anchored then
+		return false, "busy"
 	end
-	task.wait(0.06)
+	local autoEnter = LocalPlayer:GetAttribute("AutoEnter") == true
+	if box.Text == cleanWord then
+		if autoEnter then
+			return false, "duplicate"
+		end
+	else
+		local setOk = pcall(function()
+			box.Text = cleanWord
+		end)
+		if not setOk then
+			return false, "set failed"
+		end
+		task.wait(0.08)
+	end
 	if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 		return false, "cancelled"
 	end
-	if autoEnter or gui.Parent == nil or not gui.Enabled or lens.Parent == nil or not lens.Visible or box.Text == "" then
+	local _, _, postHrp = getCharacterParts()
+	if autoEnter or (postHrp ~= nil and postHrp.Anchored) or gui.Parent == nil or not gui.Enabled or lens.Parent == nil or not lens.Visible or box.Text == "" then
 		return true, autoEnter and "autoenter" or "accepted"
 	end
 	if box.TextEditable then
@@ -1952,21 +2183,30 @@ local function startAutoTypeLoop()
 					if Runtime.InFlight ~= nil and Runtime.InFlight.kind == "type" then
 						clearInFlight()
 					end
+					Runtime.LastSubmittedWord = ""
+					Runtime.LastSubmittedAt = 0
 				end
 				setStatusField("Type", "")
 				task.wait(0.35)
 			else
 				Runtime.InputOwner = "type"
 				local gui, lens, box = getTypeHuntRefs()
+				local _, _, typeHrp = getCharacterParts()
 				if gui == nil or lens == nil or box == nil then
 					Runtime.TypeStuckSince = 0
 					task.wait(0.25)
 				elseif isWorldEventActive() then
 					Runtime.TypeStuckSince = 0
 					clearInFlight()
+					Runtime.LastSubmittedWord = ""
+					Runtime.LastSubmittedAt = 0
 					triggerLeaveTypeHunt(gui)
 					setStatusField("Type", "Typing | Paused (WorldEvent)")
 					task.wait(0.8)
+				elseif typeHrp ~= nil and typeHrp.Anchored then
+					Runtime.TypeStuckSince = 0
+					setStatusField("Type", "Waiting shot")
+					task.wait(0.2)
 				elseif not lens.Visible then
 					if Runtime.TypeStuckSince == 0 then
 						Runtime.TypeStuckSince = now
@@ -1976,6 +2216,8 @@ local function startAutoTypeLoop()
 					end
 					if now - Runtime.TypeStuckSince >= 10 then
 						clearInFlight()
+						Runtime.LastSubmittedWord = ""
+						Runtime.LastSubmittedAt = 0
 						triggerLeaveTypeHunt(gui)
 						Runtime.TypeStuckSince = 0
 						task.wait(0.8)
@@ -2004,7 +2246,7 @@ local function startAutoTypeLoop()
 					if word == nil then
 						setStatusField("Type", string.format("Typing | %s | %s", rarityTag(), tostring(pickErr)))
 						task.wait(0.2)
-					elseif word == Runtime.LastSubmittedWord and (now - Runtime.LastSubmittedAt) < 2.0 then
+					elseif word == Runtime.LastSubmittedWord and (now - Runtime.LastSubmittedAt) < 5.0 then
 						setStatusField("Type", "Waiting accept")
 						task.wait(0.2)
 					else
@@ -2024,14 +2266,16 @@ local function startAutoTypeLoop()
 						end
 						if accepted then
 							Runtime.TypeSubmitCount = Runtime.TypeSubmitCount + 1
-							Runtime.TypeSkipWords[word] = os.clock() + 2.0
+							Runtime.TypeSkipWords[word] = os.clock() + 5.0
 							setStatusField("Type", "Waiting accept")
-							task.wait(0.15)
+							task.wait(0.2)
 						else
 							clearInFlight()
-							if msg ~= "cancelled" then
+							if msg ~= "cancelled" and msg ~= "busy" then
 								Runtime.TypeSkipWords[word] = os.clock() + 1.5
 								task.wait(0.25)
+							else
+								task.wait(0.2)
 							end
 						end
 					end
@@ -2141,7 +2385,11 @@ local function startAutoCycleLoop()
 		Runtime.CycleTrainActive = false
 		Runtime.CycleHuntActive = false
 		setStatusField("Cycle", "")
-		if not State.AutoTrain then
+		if State.AutoTrain and not isEventHuntOverrideActive() then
+			startAutoTrainLoop(false)
+			return
+		end
+		if not State.AutoTrain and not isEventHuntOverrideActive() then
 			stopAutoTrainSession(true)
 		end
 		startAutoHuntLoop()
@@ -2152,6 +2400,11 @@ local function startAutoCycleLoop()
 			return not Runtime.Unloaded and myGen == Runtime.CycleGen and State.AutoCycle
 		end
 		while cycleValid() do
+			if isEventHuntOverrideActive() then
+				setStatusField("Cycle", "Event: " .. (Runtime.ActiveEventName ~= "" and Runtime.ActiveEventName or "Event"))
+				task.wait(0.5)
+				continue
+			end
 			local trainTarget = clampNumber(State.TrainSecs, 5, 3600, Defaults.TrainSecs)
 			local huntTarget = clampNumber(State.HuntSecs, 5, 3600, Defaults.HuntSecs)
 			Runtime.CycleHuntActive = false
@@ -2217,13 +2470,63 @@ local function startAutoCycleLoop()
 		Runtime.CycleTrainActive = false
 		Runtime.CycleHuntActive = false
 		setStatusField("Cycle", "")
-		if not State.AutoTrain then
+		if not State.AutoTrain and not isEventHuntOverrideActive() then
 			stopAutoTrainSession(true)
 		end
 		if myGen == Runtime.CycleGen then
 			Runtime.CycleTask = nil
 		end
 	end)
+end
+
+syncEventHuntState = function()
+	if Runtime.Unloaded or Runtime.EventCheckRunning then
+		return
+	end
+	Runtime.EventCheckRunning = true
+	local ok, err = pcall(function()
+		if not State.AutoHuntEvent then
+			if Runtime.EventHuntActive then
+				Runtime.EventHuntActive = false
+				Runtime.ActiveEventName = ""
+				if State.AutoCycle then
+					startAutoCycleLoop()
+				elseif State.AutoTrain then
+					stopHuntAndTypeLoops()
+					startAutoTrainLoop(false)
+				else
+					startAutoHuntLoop()
+				end
+			end
+			return
+		end
+		local ev = getActiveWeatherEvent()
+		local active = ev ~= nil
+		local evName = (ev ~= nil and typeof(ev.Name) == "string") and ev.Name or ""
+		if active then
+			Runtime.ActiveEventName = evName
+			if not Runtime.EventHuntActive then
+				Runtime.EventHuntActive = true
+				stopAutoTrainSession(true)
+				startAutoHuntLoop()
+			end
+		elseif Runtime.EventHuntActive then
+			Runtime.EventHuntActive = false
+			Runtime.ActiveEventName = ""
+			if State.AutoCycle then
+				startAutoCycleLoop()
+			elseif State.AutoTrain then
+				stopHuntAndTypeLoops()
+				startAutoTrainLoop(false)
+			else
+				startAutoHuntLoop()
+			end
+		end
+	end)
+	Runtime.EventCheckRunning = false
+	if not ok then
+		logRemoteError("syncEventHuntState", err)
+	end
 end
 
 local function refreshPetStatus()
@@ -2471,6 +2774,215 @@ local function applyScopeArea(choice)
 	fireRemoteSafe("ScopeUse", frac)
 end
 
+local function resolveScopeAreaIndexByName(animalIndex, stageName)
+	if typeof(stageName) ~= "string" or stageName == "" then
+		return nil
+	end
+	local targetLower = string.lower(stageName)
+	local shownTarget = stageName
+	if animalIndex ~= nil and typeof(animalIndex.shownStage) == "function" then
+		local okS, sVal = pcall(animalIndex.shownStage, stageName)
+		if okS and typeof(sVal) == "string" and sVal ~= "" then
+			shownTarget = sVal
+		end
+	end
+	local shownLower = string.lower(shownTarget)
+	local stagesFolder = workspace:FindFirstChild("Stages")
+	local scopeReach = loadSharedModule("ScopeReach")
+	local count = #StaticScopeAreas
+	if scopeReach ~= nil and typeof(scopeReach.StageRange) == "table" and #scopeReach.StageRange > 0 then
+		count = #scopeReach.StageRange
+	end
+	for i = 1, count do
+		local fallback = StaticScopeAreas[i]
+		local fbName = fallback ~= nil and fallback[2] or ""
+		if string.lower(fbName) == targetLower or string.lower(fbName) == shownLower then
+			return i, fbName ~= "" and fbName or shownTarget
+		end
+		if stagesFolder ~= nil then
+			local st = stagesFolder:FindFirstChild("Stage" .. tostring(i))
+			if st ~= nil then
+				local attrName = st:GetAttribute("StageName")
+				if typeof(attrName) == "string" and attrName ~= "" then
+					local attrShown = attrName
+					if animalIndex ~= nil and typeof(animalIndex.shownStage) == "function" then
+						local okA, aVal = pcall(animalIndex.shownStage, attrName)
+						if okA and typeof(aVal) == "string" and aVal ~= "" then
+							attrShown = aVal
+						end
+					end
+					if string.lower(attrName) == targetLower or string.lower(attrName) == shownLower or string.lower(attrShown) == targetLower or string.lower(attrShown) == shownLower then
+						return i, attrShown
+					end
+				end
+			end
+		end
+	end
+	return nil, shownTarget
+end
+
+local function refreshIndexPlan(applyArea)
+	local animalIndex = loadSharedModule("AnimalIndex")
+	if animalIndex == nil or typeof(animalIndex.stages) ~= "function" or typeof(animalIndex.unlocked) ~= "function" or typeof(animalIndex.hunted) ~= "function" then
+		setIndexStatus("AnimalIndex unavailable")
+		return false
+	end
+	local okStages, stages = pcall(animalIndex.stages, false)
+	local okUnlocked, unlocked = pcall(animalIndex.unlocked, LocalPlayer)
+	if not okStages or typeof(stages) ~= "table" or not okUnlocked or typeof(unlocked) ~= "table" then
+		setIndexStatus("Syncing...")
+		return false
+	end
+	local scopeReach = loadSharedModule("ScopeReach")
+	local pts = math.max(tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0, 0)
+	local thresholds = (scopeReach ~= nil and typeof(scopeReach.StageRange) == "table" and #scopeReach.StageRange > 0) and scopeReach.StageRange or nil
+	local lastOpen = thresholds and #thresholds or #StaticScopeAreas
+	if scopeReach ~= nil and typeof(scopeReach.lastOpen) == "function" then
+		local okOpen, openVal = pcall(scopeReach.lastOpen)
+		if okOpen and isFiniteNumber(openVal) and openVal >= 1 then
+			lastOpen = math.floor(openVal)
+		end
+	end
+	local totalAnimals = 0
+	local totalUnlocked = 0
+	local nextAreaIdx = 0
+	local nextAreaName = ""
+	local nextAreaLeft = 0
+	local nextUnindexed = {}
+	local nextUnindexedWords = {}
+	for _, st in ipairs(stages) do
+		if typeof(st) == "table" and typeof(st.Animals) == "table" and typeof(st.Name) == "string" then
+			local stageMissing = {}
+			local stageMissingWords = {}
+			local stageLeft = 0
+			local stageTotal = 0
+			for _, animal in ipairs(st.Animals) do
+				if typeof(animal) == "table" and typeof(animal.name) == "string" then
+					local okH, isHunted = pcall(animalIndex.hunted, animal)
+					if okH and isHunted == true then
+						stageTotal = stageTotal + 1
+						totalAnimals = totalAnimals + 1
+						if unlocked[animal.name] then
+							totalUnlocked = totalUnlocked + 1
+						else
+							stageLeft = stageLeft + 1
+							stageMissing[animal.name] = true
+							local upperWord = string.upper(string.gsub(animal.name, "[^A-Za-z]", ""))
+							if upperWord ~= "" then
+								stageMissingWords[upperWord] = true
+							end
+						end
+					end
+				end
+			end
+			if stageTotal > 0 and stageLeft > 0 and nextAreaIdx == 0 then
+				local areaIdx, displayName = resolveScopeAreaIndexByName(animalIndex, st.Name)
+				if areaIdx ~= nil and areaIdx <= lastOpen then
+					local needPts = (thresholds ~= nil and isFiniteNumber(thresholds[areaIdx])) and thresholds[areaIdx] or ((StaticScopeAreas[areaIdx] ~= nil and StaticScopeAreas[areaIdx][1]) or 0)
+					if pts >= needPts then
+						nextAreaIdx = areaIdx
+						nextAreaName = displayName or st.Name
+						nextAreaLeft = stageLeft
+						nextUnindexed = stageMissing
+						nextUnindexedWords = stageMissingWords
+					end
+				end
+			end
+		end
+	end
+	Runtime.IndexTotalUnlocked = totalUnlocked
+	Runtime.IndexTotalAnimals = totalAnimals
+	Runtime.IndexUnindexed = nextUnindexed
+	Runtime.IndexUnindexedWords = nextUnindexedWords
+	if nextAreaIdx > 0 then
+		local areaChanged = Runtime.IndexAreaIdx ~= nextAreaIdx
+		Runtime.IndexAreaIdx = nextAreaIdx
+		Runtime.IndexAreaName = nextAreaName
+		Runtime.IndexAreaLeft = nextAreaLeft
+		Runtime.IndexCompleteNotified = false
+		if applyArea and State.AutoCompleteIndex then
+			local wasActive = Runtime.IndexActive
+			Runtime.IndexActive = true
+			if areaChanged or not wasActive then
+				local targetChoice = tostring(nextAreaIdx) .. ". " .. nextAreaName
+				State.ScopeArea = targetChoice
+				applyScopeArea(targetChoice)
+			end
+			if not wasActive then
+				stopAutoTrainSession(true)
+				startAutoHuntLoop()
+			end
+		end
+		setIndexStatus(string.format("%d/%d | %d. %s (%d left)", totalUnlocked, totalAnimals, nextAreaIdx, nextAreaName, nextAreaLeft))
+		return true
+	end
+	Runtime.IndexAreaIdx = 0
+	Runtime.IndexAreaName = ""
+	Runtime.IndexAreaLeft = 0
+	if Runtime.IndexActive then
+		Runtime.IndexActive = false
+		if not Runtime.IndexCompleteNotified and State.AutoCompleteIndex then
+			Runtime.IndexCompleteNotified = true
+			notifyUser("Index Complete", string.format("%d/%d unlocked in reachable areas", totalUnlocked, totalAnimals), 5)
+		end
+		if State.AutoCycle then
+			startAutoCycleLoop()
+		elseif State.AutoTrain and not isEventHuntOverrideActive() then
+			stopHuntAndTypeLoops()
+			startAutoTrainLoop(false)
+		else
+			startAutoHuntLoop()
+		end
+	end
+	if totalAnimals > 0 and totalUnlocked >= totalAnimals then
+		setIndexStatus(string.format("%d/%d | Complete!", totalUnlocked, totalAnimals))
+	else
+		setIndexStatus(string.format("%d/%d | Unlocked areas done", totalUnlocked, totalAnimals))
+	end
+	return false
+end
+
+local function startAutoIndexLoop()
+	Runtime.IndexGen = Runtime.IndexGen + 1
+	local myGen = Runtime.IndexGen
+	cancelThread(Runtime.IndexTask)
+	Runtime.IndexTask = nil
+	if Runtime.Unloaded then
+		return
+	end
+	if not State.AutoCompleteIndex then
+		local wasActive = Runtime.IndexActive
+		Runtime.IndexActive = false
+		Runtime.IndexAreaIdx = 0
+		Runtime.IndexAreaName = ""
+		Runtime.IndexAreaLeft = 0
+		Runtime.IndexCompleteNotified = false
+		table.clear(Runtime.IndexUnindexed)
+		table.clear(Runtime.IndexUnindexedWords)
+		refreshIndexPlan(false)
+		if wasActive then
+			if State.AutoCycle then
+				startAutoCycleLoop()
+			elseif State.AutoTrain and not isEventHuntOverrideActive() then
+				stopHuntAndTypeLoops()
+				startAutoTrainLoop(false)
+			else
+				startAutoHuntLoop()
+			end
+		end
+		return
+	end
+	Runtime.IndexTask = task.spawn(function()
+		while not Runtime.Unloaded and myGen == Runtime.IndexGen and State.AutoCompleteIndex do
+			refreshIndexPlan(true)
+			task.wait(2.0)
+		end
+		if myGen == Runtime.IndexGen then
+			Runtime.IndexTask = nil
+		end
+	end)
+end
+
 local function bindExtraListeners()
 	if Runtime.ExtraListenersBound or Runtime.Unloaded then
 		return
@@ -2601,6 +3113,45 @@ local function getLiveMinRarityChoices()
 	return out
 end
 
+local function getLiveMinSizeChoices()
+	local out = { "Any", "Normal" }
+	local seen = { Any = true, Normal = true }
+	local luck = loadSharedModule("Luck")
+	if luck ~= nil and typeof(luck.Sizes) == "table" and #luck.Sizes > 0 then
+		for i = #luck.Sizes, 1, -1 do
+			local entry = luck.Sizes[i]
+			local sName = typeof(entry) == "table" and entry[3] or nil
+			if typeof(sName) == "string" and sName ~= "" and not seen[sName] then
+				seen[sName] = true
+				if isFiniteNumber(entry[1]) then
+					SizeRankMap[sName] = entry[1]
+				end
+				table.insert(out, sName)
+			end
+		end
+		return out
+	end
+	return MinSizeChoices
+end
+
+local function getLiveMutationChoices()
+	local out = { "None" }
+	local seen = { None = true }
+	local luck = loadSharedModule("Luck")
+	if luck ~= nil and typeof(luck.Mutations) == "table" and #luck.Mutations > 0 then
+		for i = #luck.Mutations, 1, -1 do
+			local entry = luck.Mutations[i]
+			local mName = typeof(entry) == "table" and entry[1] or nil
+			if typeof(mName) == "string" and mName ~= "" and not seen[mName] then
+				seen[mName] = true
+				table.insert(out, mName)
+			end
+		end
+		return out
+	end
+	return MutationChoices
+end
+
 local function tryUpgradePen()
 	local now = os.clock()
 	if now - Runtime.LastPenUpgradeAt < 2.0 then
@@ -2633,31 +3184,6 @@ local function tryUpgradeDesk()
 	end
 	Runtime.LastDeskUpgradeAt = now
 	fireRemoteSafe("AfkUpgrade")
-end
-
-local function tryClaimTrails()
-	local now = os.clock()
-	if now - Runtime.LastTrailClaimAt < 3.0 then
-		return
-	end
-	local animalIndex = loadSharedModule("AnimalIndex")
-	if animalIndex == nil or typeof(animalIndex.claimable) ~= "function" then
-		return
-	end
-	local okList, list = pcall(animalIndex.claimable, LocalPlayer)
-	if not okList or typeof(list) ~= "table" then
-		return
-	end
-	local claimedAny = false
-	for _, stageName in ipairs(list) do
-		if typeof(stageName) == "string" and stageName ~= "" then
-			fireRemoteSafe("ClaimTrail", stageName)
-			claimedAny = true
-		end
-	end
-	if claimedAny then
-		Runtime.LastTrailClaimAt = now
-	end
 end
 
 local function tryUpgradeKeyboard()
@@ -2711,7 +3237,7 @@ local function startExtrasLoop()
 	if Runtime.Unloaded then
 		return
 	end
-	if not (State.AutoOfflineClaim or State.AutoDeskUpgrade or State.AutoPenUpgrade or State.AutoClaimTrails or State.AutoFreeChest or State.AutoKeyboard) then
+	if not (State.AutoOfflineClaim or State.AutoDeskUpgrade or State.AutoPenUpgrade or State.AutoFreeChest or State.AutoKeyboard) then
 		return
 	end
 	Runtime.ExtraTask = task.spawn(function()
@@ -2731,9 +3257,6 @@ local function startExtrasLoop()
 			end
 			if State.AutoKeyboard then
 				tryUpgradeKeyboard()
-			end
-			if State.AutoClaimTrails then
-				tryClaimTrails()
 			end
 			if State.AutoFreeChest and LocalPlayer:GetAttribute("FreeChestClaimed") ~= true then
 				tryClaimFreeChest()
@@ -2819,10 +3342,24 @@ local function resetAllDefaults()
 	Runtime.ResetArmedUntil = 0
 	Runtime.Resetting = true
 	for key, val in pairs(Defaults) do
-		State[key] = val
+		if key == "SelectedMutations" then
+			State.SelectedMutations = {}
+		else
+			State[key] = val
+		end
 	end
 	Runtime.CycleTrainActive = false
 	Runtime.CycleHuntActive = false
+	Runtime.EventHuntActive = false
+	Runtime.ActiveEventName = ""
+	Runtime.LastEventCheckAt = 0
+	Runtime.IndexActive = false
+	Runtime.IndexAreaIdx = 0
+	Runtime.IndexAreaName = ""
+	Runtime.IndexAreaLeft = 0
+	Runtime.IndexCompleteNotified = false
+	table.clear(Runtime.IndexUnindexed)
+	table.clear(Runtime.IndexUnindexedWords)
 	Runtime.Status.Cycle = ""
 	Runtime.Status.Train = ""
 	Runtime.Status.Hunt = ""
@@ -2845,12 +3382,15 @@ local function resetAllDefaults()
 	safeSetElement(el.HuntSecs, tostring(Defaults.HuntSecs))
 	safeSetElement(el.AutoTrain, Defaults.AutoTrain)
 	safeSetElement(el.AutoHunt, Defaults.AutoHunt)
+	safeSetElement(el.AutoHuntEvent, Defaults.AutoHuntEvent)
 	safeSetElement(el.MinRarity, { Defaults.MinRarity })
+	safeSetElement(el.MinSize, { Defaults.MinSize })
+	safeSetElement(el.SelectedMutations, {})
+	safeSetElement(el.AutoCompleteIndex, Defaults.AutoCompleteIndex)
 	safeSetElement(el.AutoEquipBest, Defaults.AutoEquipBest)
 	safeSetElement(el.AutoKeyboard, Defaults.AutoKeyboard)
 	safeSetElement(el.AutoPenUpgrade, Defaults.AutoPenUpgrade)
 	safeSetElement(el.AutoDeskUpgrade, Defaults.AutoDeskUpgrade)
-	safeSetElement(el.AutoClaimTrails, Defaults.AutoClaimTrails)
 	safeSetElement(el.AutoOfflineClaim, Defaults.AutoOfflineClaim)
 	safeSetElement(el.AutoFreeChest, Defaults.AutoFreeChest)
 	safeSetElement(el.LuckySwitch, Defaults.LuckySwitch)
@@ -2919,6 +3459,18 @@ local function cleanup()
 	Runtime.Resetting = false
 	Runtime.CycleTrainActive = false
 	Runtime.CycleHuntActive = false
+	Runtime.EventHuntActive = false
+	Runtime.ActiveEventName = ""
+	Runtime.LastEventCheckAt = 0
+	Runtime.EventCheckRunning = false
+	Runtime.IndexGen = Runtime.IndexGen + 1
+	Runtime.IndexActive = false
+	Runtime.IndexAreaIdx = 0
+	Runtime.IndexAreaName = ""
+	Runtime.IndexAreaLeft = 0
+	Runtime.IndexCompleteNotified = false
+	table.clear(Runtime.IndexUnindexed)
+	table.clear(Runtime.IndexUnindexedWords)
 	Runtime.TypeStuckSince = 0
 	Runtime.InputOwner = "none"
 	clearInFlight()
@@ -2935,6 +3487,7 @@ local function cleanup()
 	cancelThread(Runtime.PetTask)
 	cancelThread(Runtime.ExtraTask)
 	cancelThread(Runtime.StatusTask)
+	cancelThread(Runtime.IndexTask)
 	Runtime.CycleTask = nil
 	Runtime.TrainTask = nil
 	Runtime.HuntTask = nil
@@ -2942,12 +3495,17 @@ local function cleanup()
 	Runtime.PetTask = nil
 	Runtime.ExtraTask = nil
 	Runtime.StatusTask = nil
+	Runtime.IndexTask = nil
 	Runtime.HuntListenersBound = false
 	Runtime.PetListenersBound = false
 	Runtime.ExtraListenersBound = false
 	table.clear(Runtime.PendingIds)
 	table.clear(Runtime.SkipIds)
 	table.clear(Runtime.TypeSkipWords)
+	table.clear(Runtime.PetsSnapshot)
+	table.clear(Runtime.ScopeAreaMap)
+	table.clear(Runtime.ScopeAreaOptions)
+	Runtime.ClickedTaps = setmetatable({}, { __mode = "k" })
 	table.clear(Runtime.Remotes)
 	table.clear(Runtime.RemoteFailAt)
 	table.clear(Runtime.SharedCache)
@@ -3016,6 +3574,7 @@ local Window = Rayfield:CreateWindow({
 })
 
 local HuntTab = Window:CreateTab("Hunt", 0)
+local IndexTab = Window:CreateTab("Index", 0)
 local PetsTab = Window:CreateTab("Pets", 0)
 local UpgradesTab = Window:CreateTab("Upgrades", 0)
 local ExtrasTab = Window:CreateTab("Extras", 0)
@@ -3112,6 +3671,20 @@ Runtime.Elements.AutoHunt = HuntTab:CreateToggle({
 	end),
 })
 
+Runtime.Elements.AutoHuntEvent = HuntTab:CreateToggle({
+	Name = "Auto Hunt Event (Stop Train)",
+	CurrentValue = State.AutoHuntEvent,
+	Flag = "AutoHuntEvent",
+	Callback = safeCallback("AutoHuntEvent", function(value)
+		if Runtime.Resetting then
+			return
+		end
+		State.AutoHuntEvent = value == true
+		Runtime.LastEventCheckAt = 0
+		task.spawn(syncEventHuntState)
+	end),
+})
+
 Runtime.Elements.MinRarity = HuntTab:CreateDropdown({
 	Name = "Min Rarity",
 	Options = MinRarityChoices,
@@ -3123,6 +3696,50 @@ Runtime.Elements.MinRarity = HuntTab:CreateDropdown({
 			return
 		end
 		State.MinRarity = validateChoice(option, MinRarityChoices, Defaults.MinRarity)
+	end),
+})
+
+Runtime.Elements.MinSize = HuntTab:CreateDropdown({
+	Name = "Min Size",
+	Options = MinSizeChoices,
+	CurrentOption = { State.MinSize },
+	MultipleOptions = false,
+	Flag = "MinSize",
+	Callback = safeCallback("MinSize", function(option)
+		if Runtime.Resetting then
+			return
+		end
+		State.MinSize = validateChoice(option, MinSizeChoices, Defaults.MinSize)
+	end),
+})
+
+Runtime.Elements.SelectedMutations = HuntTab:CreateDropdown({
+	Name = "Mutations (Multi)",
+	Options = MutationChoices,
+	CurrentOption = {},
+	MultipleOptions = true,
+	Flag = "SelectedMutations",
+	Callback = safeCallback("SelectedMutations", function(option)
+		if Runtime.Resetting then
+			return
+		end
+		State.SelectedMutations = validateMultiChoice(option, MutationChoices)
+	end),
+})
+
+IndexTab:CreateSection("Index Completion")
+Runtime.Elements.IndexStatusLabel = IndexTab:CreateLabel("Index: Waiting for sync...")
+
+Runtime.Elements.AutoCompleteIndex = IndexTab:CreateToggle({
+	Name = "Auto Complete Index",
+	CurrentValue = State.AutoCompleteIndex,
+	Flag = "AutoCompleteIndex",
+	Callback = safeCallback("AutoCompleteIndex", function(value)
+		if Runtime.Resetting then
+			return
+		end
+		State.AutoCompleteIndex = value == true
+		task.spawn(startAutoIndexLoop)
 	end),
 })
 
@@ -3139,6 +3756,25 @@ Runtime.Elements.AutoEquipBest = PetsTab:CreateToggle({
 		end
 		State.AutoEquipBest = value == true
 		task.spawn(startEquipBestLoop)
+	end),
+})
+
+PetsTab:CreateSection("Scope")
+Runtime.Elements.ScopeArea = PetsTab:CreateDropdown({
+	Name = "Scope Area",
+	Options = ScopeAreaChoices,
+	CurrentOption = { State.ScopeArea },
+	MultipleOptions = false,
+	Flag = "ScopeArea",
+	Callback = safeCallback("ScopeArea", function(option)
+		if Runtime.Resetting then
+			return
+		end
+		local selected = validateChoice(option, Runtime.ScopeAreaOptions, Defaults.ScopeArea)
+		State.ScopeArea = selected
+		task.spawn(function()
+			applyScopeArea(selected)
+		end)
 	end),
 })
 
@@ -3183,19 +3819,6 @@ Runtime.Elements.AutoDeskUpgrade = UpgradesTab:CreateToggle({
 	end),
 })
 
-Runtime.Elements.AutoClaimTrails = UpgradesTab:CreateToggle({
-	Name = "Auto Claim Index Trails",
-	CurrentValue = State.AutoClaimTrails,
-	Flag = "AutoClaimTrails",
-	Callback = safeCallback("AutoClaimTrails", function(value)
-		if Runtime.Resetting then
-			return
-		end
-		State.AutoClaimTrails = value == true
-		task.spawn(startExtrasLoop)
-	end),
-})
-
 ExtrasTab:CreateSection("QoL Automation")
 Runtime.Elements.AutoOfflineClaim = ExtrasTab:CreateToggle({
 	Name = "Auto Claim Offline Earnings",
@@ -3234,25 +3857,6 @@ Runtime.Elements.LuckySwitch = ExtrasTab:CreateToggle({
 		State.LuckySwitch = value == true
 		task.spawn(function()
 			syncLuckySwitchRemote(State.LuckySwitch)
-		end)
-	end),
-})
-
-ExtrasTab:CreateSection("Scope")
-Runtime.Elements.ScopeArea = ExtrasTab:CreateDropdown({
-	Name = "Scope Area",
-	Options = ScopeAreaChoices,
-	CurrentOption = { State.ScopeArea },
-	MultipleOptions = false,
-	Flag = "ScopeArea",
-	Callback = safeCallback("ScopeArea", function(option)
-		if Runtime.Resetting then
-			return
-		end
-		local selected = validateChoice(option, Runtime.ScopeAreaOptions, Defaults.ScopeArea)
-		State.ScopeArea = selected
-		task.spawn(function()
-			applyScopeArea(selected)
 		end)
 	end),
 })
@@ -3314,6 +3918,35 @@ if connOk2 and respawnConn ~= nil then
 	table.insert(Runtime.Connections, respawnConn)
 end
 
+for _, attrName in ipairs({ "WeatherOverride", "WeatherOverrideUntil", "WorldEventActive" }) do
+	local okAttr, attrConn = pcall(function()
+		return ReplicatedStorage:GetAttributeChangedSignal(attrName):Connect(function()
+			if not Runtime.Unloaded and State.AutoHuntEvent then
+				Runtime.LastEventCheckAt = 0
+				task.spawn(syncEventHuntState)
+			end
+		end)
+	end)
+	if okAttr and attrConn ~= nil then
+		table.insert(Runtime.Connections, attrConn)
+	end
+end
+
+for _, attrName in ipairs({ "UnlockedAnimals", "ScopePoints" }) do
+	local okIdx, idxConn = pcall(function()
+		return LocalPlayer:GetAttributeChangedSignal(attrName):Connect(function()
+			if not Runtime.Unloaded then
+				task.spawn(function()
+					refreshIndexPlan(State.AutoCompleteIndex)
+				end)
+			end
+		end)
+	end)
+	if okIdx and idxConn ~= nil then
+		table.insert(Runtime.Connections, idxConn)
+	end
+end
+
 startStatusRenderer()
 task.spawn(requestPetSync)
 task.spawn(function()
@@ -3324,6 +3957,23 @@ task.spawn(function()
 			minDrop:Refresh(liveTiers)
 		end)
 	end
+	local liveSizes = getLiveMinSizeChoices()
+	local sizeDrop = Runtime.Elements.MinSize
+	if sizeDrop ~= nil and typeof(sizeDrop.Refresh) == "function" and not Runtime.Unloaded then
+		pcall(function()
+			sizeDrop:Refresh(liveSizes)
+		end)
+	end
+	local liveMuts = getLiveMutationChoices()
+	local mutDrop = Runtime.Elements.SelectedMutations
+	if mutDrop ~= nil and typeof(mutDrop.Refresh) == "function" and not Runtime.Unloaded then
+		pcall(function()
+			mutDrop:Refresh(liveMuts)
+		end)
+	end
+end)
+task.spawn(function()
+	refreshIndexPlan(false)
 end)
 task.spawn(function()
 	local refreshed = buildScopeAreaList()
