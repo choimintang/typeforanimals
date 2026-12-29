@@ -3,6 +3,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
+assert(LocalPlayer ~= nil, "HuntHub: LocalPlayer unavailable")
 
 local function safeGetIdentity()
 	if typeof(getthreadidentity) == "function" then
@@ -217,6 +218,8 @@ local Runtime = {
 	ExtraGen = 0,
 	ResetGen = 0,
 	StatusGen = 0,
+	ModeGen = 0,
+	LuckyGen = 0,
 	CycleTask = nil,
 	TrainTask = nil,
 	HuntTask = nil,
@@ -224,10 +227,12 @@ local Runtime = {
 	PetTask = nil,
 	ExtraTask = nil,
 	StatusTask = nil,
+	ResetTask = nil,
+	LuckyTask = nil,
 	SeatExitAt = 0,
 	LastCutsceneSkipAt = 0,
-	LastLuckySyncAt = 0,
 	LastScopeUseAt = 0,
+	LastScopeStage = 0,
 	SharedCache = {},
 	SharedFailAt = {},
 	ClientCache = {},
@@ -273,6 +278,7 @@ local Runtime = {
 	EquipNextIn = 0,
 	LastPenUpgradeAt = 0,
 	LastDeskUpgradeAt = 0,
+	LastKeyboardUpgradeAt = 0,
 	Rayfield = nil,
 	Elements = {},
 }
@@ -1198,6 +1204,12 @@ local function walkToPos(targetPos, arriveRadius, timeoutSec, statusField, statu
 			end
 			return true, "Training"
 		end
+		if not isTrainWalk and LocalPlayer:GetAttribute("AfkTraining") == true then
+			if myMoveToken == Runtime.MoveToken then
+				stopWalkSilently()
+			end
+			return false, "AfkTraining"
+		end
 		task.wait(0.25)
 		if Runtime.Unloaded or myMoveToken ~= Runtime.MoveToken or not isStillValid() then
 			break
@@ -1207,6 +1219,12 @@ local function walkToPos(targetPos, arriveRadius, timeoutSec, statusField, statu
 				stopWalkSilently()
 			end
 			return true, "Training"
+		end
+		if not isTrainWalk and LocalPlayer:GetAttribute("AfkTraining") == true then
+			if myMoveToken == Runtime.MoveToken then
+				stopWalkSilently()
+			end
+			return false, "AfkTraining"
 		end
 		local _, hum, hrp = getCharacterParts()
 		if hum == nil or hrp == nil then
@@ -1625,6 +1643,9 @@ local function getMinInputGap()
 end
 
 local function clearInFlight()
+	if Runtime.InFlight ~= nil and Runtime.InFlight.kind == "shoot" and Runtime.InputOwner == "shoot" then
+		Runtime.InputOwner = "none"
+	end
 	Runtime.InFlight = nil
 end
 
@@ -1650,6 +1671,12 @@ local function stopHuntAndTypeLoops()
 	Runtime.TypeTask = nil
 	Runtime.InputOwner = "none"
 	clearInFlight()
+	Runtime.LastSubmittedWord = ""
+	Runtime.LastSubmittedAt = 0
+	local now = os.clock()
+	pruneIdMap(Runtime.PendingIds, now)
+	pruneIdMap(Runtime.SkipIds, now)
+	table.clear(Runtime.TypeSkipWords)
 	stopWalkNow()
 	setStatusField("Hunt", "")
 	setStatusField("Type", "")
@@ -2687,11 +2714,14 @@ local function restoreAfterEvent()
 			applyScopeArea(prev)
 		end
 	end
+	local wasIndexActive = Runtime.IndexActive
 	if State.AutoCompleteIndex and typeof(refreshIndexPlan) == "function" then
 		pcall(refreshIndexPlan, true)
 	end
 	if isIndexHuntOverrideActive() then
-		startAutoHuntLoop()
+		if wasIndexActive then
+			startAutoHuntLoop()
+		end
 	elseif State.AutoCycle then
 		startAutoCycleLoop()
 	elseif State.AutoTrain then
@@ -2881,12 +2911,17 @@ local function syncLuckySwitchRemote(enabled)
 	if Runtime.Unloaded then
 		return
 	end
-	local now = os.clock()
-	if now - Runtime.LastLuckySyncAt < 0.3 then
-		return
-	end
-	Runtime.LastLuckySyncAt = now
-	fireRemoteSafe("LuckyTypeSwitch", enabled == true)
+	Runtime.LuckyGen = Runtime.LuckyGen + 1
+	local myGen = Runtime.LuckyGen
+	cancelThread(Runtime.LuckyTask)
+	local targetVal = enabled == true
+	Runtime.LuckyTask = task.delay(0.3, function()
+		if Runtime.Unloaded or myGen ~= Runtime.LuckyGen then
+			return
+		end
+		Runtime.LuckyTask = nil
+		fireRemoteSafe("LuckyTypeSwitch", targetVal)
+	end)
 end
 
 local function getStaticScopeAreaList()
@@ -2961,11 +2996,11 @@ end
 
 applyScopeArea = function(choice)
 	if Runtime.Unloaded then
-		return
+		return false
 	end
 	local now = os.clock()
 	if now - Runtime.LastScopeUseAt < 0.12 then
-		return
+		return true
 	end
 	local areaIndex = Runtime.ScopeAreaMap[choice]
 	if areaIndex == nil then
@@ -2981,7 +3016,7 @@ applyScopeArea = function(choice)
 	if areaIndex == nil or areaIndex == 0 then
 		Runtime.LastScopeUseAt = now
 		fireRemoteSafe("ScopeUse", 1)
-		return
+		return true
 	end
 	local scopeReach = loadSharedModule("ScopeReach")
 	local pts = math.max(tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0, 0)
@@ -3003,7 +3038,7 @@ applyScopeArea = function(choice)
 	local needPts = isFiniteNumber(thresholds[areaIndex]) and thresholds[areaIndex] or math.huge
 	if areaIndex > lastOpen or pts < needPts then
 		notifyUser("Scope Area", "Area locked (need " .. formatShortNumber(needPts) .. " pts)", 3)
-		return
+		return false
 	end
 	local maxArea = areaIndex
 	if scopeReach ~= nil and typeof(scopeReach.reached) == "function" then
@@ -3024,11 +3059,19 @@ applyScopeArea = function(choice)
 	local frac = 1
 	if areaIndex < maxArea and pts > 0 then
 		local nextThresh = thresholds[areaIndex + 1]
-		local maxPts = isFiniteNumber(nextThresh) and (nextThresh - 1) or pts
-		frac = math.clamp(math.max(needPts, maxPts) / pts, 0, 1)
+		if needPts <= 0 then
+			frac = 0
+		elseif isFiniteNumber(nextThresh) and nextThresh > needPts then
+			local upper = nextThresh - 1
+			local targetPts = math.clamp(math.floor((needPts + upper) * 0.5), needPts, upper)
+			frac = math.clamp(targetPts / pts, 0, 1)
+		else
+			frac = math.clamp(needPts / pts, 0, 1)
+		end
 	end
 	Runtime.LastScopeUseAt = now
 	fireRemoteSafe("ScopeUse", frac)
+	return true
 end
 
 local function readUnlockedAnimalsAttr()
@@ -3498,6 +3541,10 @@ local function tryUpgradeDesk()
 end
 
 local function tryUpgradeKeyboard()
+	local now = os.clock()
+	if now - Runtime.LastKeyboardUpgradeAt < 2.0 then
+		return
+	end
 	local typeShop = loadSharedModule("TypeShop")
 	if typeShop == nil or typeof(typeShop.ById) ~= "table" or typeof(typeShop.owned) ~= "function" or typeof(typeShop.price) ~= "function" then
 		return
@@ -3532,23 +3579,39 @@ local function tryUpgradeKeyboard()
 		end
 	end
 	if bestAffordable ~= nil and bestOrder > bestOwnedOrder then
+		Runtime.LastKeyboardUpgradeAt = now
 		fireRemoteSafe("TypeShopBuy", bestAffordable)
 		return
 	end
 	if bestOwned ~= nil and currentTypeId ~= bestOwned then
+		Runtime.LastKeyboardUpgradeAt = now
 		fireRemoteSafe("TypeShopEquip", bestOwned)
 	end
 end
 
-local function trySmartSellPets()
+local function isPetProtectedLimited(eggs, pet)
+	if pet.Limited == true or pet.Boost ~= nil then
+		return true
+	end
+	if eggs ~= nil and typeof(eggs.tierOf) == "function" and typeof(pet.Animal) == "string" then
+		local okT, tier = pcall(eggs.tierOf, pet.Animal)
+		if okT and (tier == "Scaled" or tier == "Event") then
+			return true
+		end
+	end
+	return false
+end
+
+local function trySmartSellPets(myGen)
 	local now = os.clock()
 	if now - Runtime.LastSellAt < 4.0 then
 		return
 	end
-	if typeof(Runtime.PetsSnapshot) ~= "table" or #Runtime.PetsSnapshot == 0 then
+	if Runtime.MaxEquipped <= 0 or typeof(Runtime.PetsSnapshot) ~= "table" or #Runtime.PetsSnapshot == 0 then
 		return
 	end
 	local petsMod = loadSharedModule("Pets")
+	local eggs = loadSharedModule("Eggs")
 	local ranked = {}
 	local equippedCount = 0
 	for _, pet in ipairs(Runtime.PetsSnapshot) do
@@ -3566,29 +3629,45 @@ local function trySmartSellPets()
 		local sortOk = pcall(table.sort, ranked, petsMod.byRank)
 		if not sortOk then
 			table.sort(ranked, function(a, b)
-				return (tonumber(a.Sell) or 0) > (tonumber(b.Sell) or 0)
+				return (tonumber(a.Cash) or tonumber(a.Sell) or 0) > (tonumber(b.Cash) or tonumber(b.Sell) or 0)
 			end)
 		end
 	else
 		table.sort(ranked, function(a, b)
-			return (tonumber(a.Sell) or 0) > (tonumber(b.Sell) or 0)
+			return (tonumber(a.Cash) or tonumber(a.Sell) or 0) > (tonumber(b.Cash) or tonumber(b.Sell) or 0)
 		end)
 	end
-	local cap = math.max(tonumber(Runtime.MaxEquipped) or 0, equippedCount, 8)
+	local eggsCap = 0
+	if eggs ~= nil and typeof(eggs.maxEquipped) == "function" then
+		local okCap, cVal = pcall(eggs.maxEquipped, LocalPlayer)
+		if okCap and isFiniteNumber(cVal) then
+			eggsCap = math.floor(cVal)
+		end
+	end
+	local cap = math.max(tonumber(Runtime.MaxEquipped) or 0, eggsCap, equippedCount, 8)
 	if #ranked <= cap then
 		return
 	end
 	local protectedIds = {}
+	local topNeedsEquip = equippedCount < math.min(cap, #ranked)
 	for i = 1, math.min(cap, #ranked) do
 		local p = ranked[i]
 		if p.Id ~= nil then
 			protectedIds[p.Id] = true
 		end
+		if p.Equipped ~= true then
+			topNeedsEquip = true
+		end
+	end
+	if topNeedsEquip then
+		Runtime.LastSellAt = now
+		fireEquipBest()
+		return
 	end
 	local toSell = {}
 	for i = cap + 1, #ranked do
 		local p = ranked[i]
-		if p.Id ~= nil and not protectedIds[p.Id] and p.Equipped ~= true and p.Limited ~= true and p.Locked ~= true and p.Favorite ~= true then
+		if p.Id ~= nil and not protectedIds[p.Id] and p.Equipped ~= true and not isPetProtectedLimited(eggs, p) and p.Locked ~= true and p.Favorite ~= true then
 			table.insert(toSell, p.Id)
 		end
 	end
@@ -3596,16 +3675,9 @@ local function trySmartSellPets()
 		return
 	end
 	Runtime.LastSellAt = now
-	if equippedCount < cap then
-		fireEquipBest()
-		task.wait(0.3)
-		if Runtime.Unloaded or not State.AutoSellPets then
-			return
-		end
-	end
 	local maxBatch = math.min(#toSell, 15)
 	for i = 1, maxBatch do
-		if Runtime.Unloaded or not State.AutoSellPets then
+		if Runtime.Unloaded or myGen ~= Runtime.ExtraGen or not State.AutoSellPets then
 			return
 		end
 		fireRemoteSafe("EggAction", "Sell", toSell[i])
@@ -3646,7 +3718,7 @@ local function startExtrasLoop()
 				tryUpgradeKeyboard()
 			end
 			if State.AutoSellPets then
-				trySmartSellPets()
+				trySmartSellPets(myGen)
 			end
 			if State.AutoFreeChest and LocalPlayer:GetAttribute("FreeChestClaimed") ~= true then
 				tryClaimFreeChest()
@@ -3722,7 +3794,7 @@ local function clearSavedConfigFile()
 		end
 	end
 	if Runtime.Rayfield ~= nil and typeof(Runtime.Rayfield.SaveConfiguration) == "function" then
-		local saveOk, saveErr = pcall(function()
+		local saveOk, saveErr = withExecIdentity(function()
 			Runtime.Rayfield:SaveConfiguration()
 		end)
 		if saveOk then
@@ -3736,6 +3808,12 @@ end
 local function resetAllDefaults()
 	local prevLucky = State.LuckySwitch
 	Runtime.ResetGen = Runtime.ResetGen + 1
+	cancelThread(Runtime.ResetTask)
+	Runtime.ResetTask = nil
+	Runtime.ModeGen = Runtime.ModeGen + 1
+	Runtime.LuckyGen = Runtime.LuckyGen + 1
+	cancelThread(Runtime.LuckyTask)
+	Runtime.LuckyTask = nil
 	Runtime.ResetArmedUntil = 0
 	Runtime.Resetting = true
 	for key, val in pairs(Defaults) do
@@ -3831,9 +3909,11 @@ local function handleResetButton()
 	end
 	Runtime.ResetGen = Runtime.ResetGen + 1
 	local myResetGen = Runtime.ResetGen
+	cancelThread(Runtime.ResetTask)
+	Runtime.ResetTask = nil
 	Runtime.ResetArmedUntil = now + 5
 	notifyUser("Confirm Reset", "Tap Reset Config again within 5s.", 5)
-	task.spawn(function()
+	Runtime.ResetTask = task.spawn(function()
 		while not Runtime.Unloaded and myResetGen == Runtime.ResetGen do
 			local left = Runtime.ResetArmedUntil - os.clock()
 			if left <= 0 then
@@ -3843,6 +3923,9 @@ local function handleResetButton()
 			end
 			setResetStatus(string.format("Tap again in %ds", math.ceil(left)))
 			task.wait(math.min(0.25, left))
+		end
+		if myResetGen == Runtime.ResetGen then
+			Runtime.ResetTask = nil
 		end
 	end)
 end
@@ -3860,6 +3943,8 @@ local function cleanup()
 	Runtime.ExtraGen = Runtime.ExtraGen + 1
 	Runtime.ResetGen = Runtime.ResetGen + 1
 	Runtime.StatusGen = Runtime.StatusGen + 1
+	Runtime.ModeGen = Runtime.ModeGen + 1
+	Runtime.LuckyGen = Runtime.LuckyGen + 1
 	Runtime.ResetArmedUntil = 0
 	Runtime.Resetting = false
 	Runtime.UiMuteDepth = 0
@@ -3871,6 +3956,8 @@ local function cleanup()
 	Runtime.LastEventCheckAt = 0
 	Runtime.LastQuestStatus = ""
 	Runtime.LastSellAt = 0
+	Runtime.LastKeyboardUpgradeAt = 0
+	Runtime.LastScopeStage = 0
 	Runtime.LastMutationText = ""
 	Runtime.LastIndexStatus = ""
 	Runtime.EventCheckRunning = false
@@ -3880,6 +3967,7 @@ local function cleanup()
 	Runtime.VirtualUser = nil
 	Runtime.VirtualInputManager = nil
 	table.clear(WallExcludeBuf)
+	WallRayParams.FilterDescendantsInstances = {}
 	Runtime.IndexGen = Runtime.IndexGen + 1
 	Runtime.IndexActive = false
 	Runtime.IndexAreaIdx = 0
@@ -3906,6 +3994,8 @@ local function cleanup()
 	cancelThread(Runtime.ExtraTask)
 	cancelThread(Runtime.StatusTask)
 	cancelThread(Runtime.IndexTask)
+	cancelThread(Runtime.ResetTask)
+	cancelThread(Runtime.LuckyTask)
 	Runtime.CycleTask = nil
 	Runtime.TrainTask = nil
 	Runtime.HuntTask = nil
@@ -3914,6 +4004,8 @@ local function cleanup()
 	Runtime.ExtraTask = nil
 	Runtime.StatusTask = nil
 	Runtime.IndexTask = nil
+	Runtime.ResetTask = nil
+	Runtime.LuckyTask = nil
 	Runtime.HuntListenersBound = false
 	Runtime.PetListenersBound = false
 	Runtime.ExtraListenersBound = false
@@ -4024,7 +4116,14 @@ Runtime.Elements.AutoCycle = HuntTab:CreateToggle({
 				setElementMuted(Runtime.Elements.AutoHunt, false)
 			end
 		end
-		task.spawn(startAutoCycleLoop)
+		Runtime.ModeGen = Runtime.ModeGen + 1
+		local myModeGen = Runtime.ModeGen
+		task.spawn(function()
+			if Runtime.Unloaded or myModeGen ~= Runtime.ModeGen then
+				return
+			end
+			startAutoCycleLoop()
+		end)
 	end),
 })
 
@@ -4037,8 +4136,9 @@ Runtime.Elements.AutoTrain = HuntTab:CreateToggle({
 			return
 		end
 		State.AutoTrain = value == true
+		local wasCycle = false
 		if State.AutoTrain then
-			local wasCycle = State.AutoCycle
+			wasCycle = State.AutoCycle
 			if wasCycle then
 				State.AutoCycle = false
 				setElementMuted(Runtime.Elements.AutoCycle, false)
@@ -4047,19 +4147,24 @@ Runtime.Elements.AutoTrain = HuntTab:CreateToggle({
 				State.AutoHunt = false
 				setElementMuted(Runtime.Elements.AutoHunt, false)
 			end
-			task.spawn(function()
+		end
+		Runtime.ModeGen = Runtime.ModeGen + 1
+		local myModeGen = Runtime.ModeGen
+		task.spawn(function()
+			if Runtime.Unloaded or myModeGen ~= Runtime.ModeGen then
+				return
+			end
+			if State.AutoTrain then
 				if wasCycle then
 					startAutoCycleLoop()
 				else
 					startAutoTrainLoop(false)
 				end
-			end)
-		elseif not Runtime.CycleTrainActive then
-			task.spawn(function()
+			elseif not Runtime.CycleTrainActive then
 				stopAutoTrainSession(true)
 				startAutoHuntLoop()
-			end)
-		end
+			end
+		end)
 	end),
 })
 
@@ -4072,8 +4177,9 @@ Runtime.Elements.AutoHunt = HuntTab:CreateToggle({
 			return
 		end
 		State.AutoHunt = value == true
+		local wasCycle = false
 		if State.AutoHunt then
-			local wasCycle = State.AutoCycle
+			wasCycle = State.AutoCycle
 			if wasCycle then
 				State.AutoCycle = false
 				setElementMuted(Runtime.Elements.AutoCycle, false)
@@ -4082,17 +4188,24 @@ Runtime.Elements.AutoHunt = HuntTab:CreateToggle({
 				State.AutoTrain = false
 				setElementMuted(Runtime.Elements.AutoTrain, false)
 			end
-			task.spawn(function()
+		end
+		Runtime.ModeGen = Runtime.ModeGen + 1
+		local myModeGen = Runtime.ModeGen
+		task.spawn(function()
+			if Runtime.Unloaded or myModeGen ~= Runtime.ModeGen then
+				return
+			end
+			if State.AutoHunt then
 				if wasCycle then
 					startAutoCycleLoop()
 				else
 					stopAutoTrainSession(true)
 					startAutoHuntLoop()
 				end
-			end)
-		else
-			task.spawn(startAutoHuntLoop)
-		end
+			else
+				startAutoHuntLoop()
+			end
+		end)
 	end),
 })
 
@@ -4252,10 +4365,18 @@ Runtime.Elements.ScopeArea = PetsTab:CreateDropdown({
 		if isUiMuted() then
 			return
 		end
+		local prevScope = State.ScopeArea
 		local selected = validateChoice(option, Runtime.ScopeAreaOptions, Defaults.ScopeArea)
 		State.ScopeArea = selected
+		if Runtime.EventHuntActive then
+			Runtime.PrevScopeAreaBeforeEvent = ""
+		end
 		task.spawn(function()
-			applyScopeArea(selected)
+			local applied = applyScopeArea(selected)
+			if not applied and not Runtime.Unloaded and State.ScopeArea == selected then
+				State.ScopeArea = prevScope
+				setScopeAreaDropdownUi(prevScope)
+			end
 		end)
 	end),
 })
@@ -4395,6 +4516,8 @@ local connOk2, respawnConn = pcall(function()
 			Runtime.SeatExitAt = 0
 			Runtime.InputOwner = "none"
 			Runtime.AfkZoneCache = nil
+			table.clear(WallExcludeBuf)
+			WallRayParams.FilterDescendantsInstances = {}
 			clearInFlight()
 		end
 	end)
@@ -4422,6 +4545,27 @@ for _, attrName in ipairs({ "UnlockedAnimals", "ScopePoints" }) do
 		return LocalPlayer:GetAttributeChangedSignal(attrName):Connect(function()
 			if not Runtime.Unloaded then
 				task.spawn(function()
+					if attrName == "ScopePoints" then
+						local scopeReach = loadSharedModule("ScopeReach")
+						local pts = math.max(tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0, 0)
+						local curStage = 0
+						if scopeReach ~= nil and typeof(scopeReach.reached) == "function" then
+							local okR, rVal = pcall(scopeReach.reached, pts)
+							if okR and isFiniteNumber(rVal) then
+								curStage = math.floor(rVal)
+							end
+						end
+						if curStage > 0 and curStage ~= Runtime.LastScopeStage then
+							Runtime.LastScopeStage = curStage
+							local refreshed = buildScopeAreaList()
+							local scopeDrop = Runtime.Elements.ScopeArea
+							if scopeDrop ~= nil and typeof(scopeDrop.Refresh) == "function" and not Runtime.Unloaded then
+								withExecIdentity(function()
+									scopeDrop:Refresh(refreshed)
+								end)
+							end
+						end
+					end
 					local ok, err = pcall(refreshIndexPlan, State.AutoCompleteIndex)
 					if not ok then
 						setIndexStatus("Err: " .. string.sub(tostring(err), 1, 40))
