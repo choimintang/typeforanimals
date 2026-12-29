@@ -1,7 +1,26 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
+
+local function safeGetIdentity()
+	if typeof(getthreadidentity) == "function" then
+		local ok, id = pcall(getthreadidentity)
+		if ok and typeof(id) == "number" then
+			return id
+		end
+	end
+	return nil
+end
+
+local function safeSetIdentity(id)
+	if id ~= nil and typeof(setthreadidentity) == "function" then
+		pcall(setthreadidentity, id)
+	end
+end
+
+local ExecIdentity = safeGetIdentity()
 
 local function safeGetEnv()
 	if typeof(getgenv) == "function" then
@@ -122,6 +141,7 @@ local Defaults = {
 	SelectedMutations = {},
 	AutoCompleteIndex = false,
 	AutoEquipBest = false,
+	AutoSellPets = false,
 	AutoKeyboard = false,
 	AutoPenUpgrade = false,
 	AutoDeskUpgrade = false,
@@ -144,6 +164,7 @@ local State = {
 	SelectedMutations = {},
 	AutoCompleteIndex = Defaults.AutoCompleteIndex,
 	AutoEquipBest = Defaults.AutoEquipBest,
+	AutoSellPets = Defaults.AutoSellPets,
 	AutoKeyboard = Defaults.AutoKeyboard,
 	AutoPenUpgrade = Defaults.AutoPenUpgrade,
 	AutoDeskUpgrade = Defaults.AutoDeskUpgrade,
@@ -164,7 +185,12 @@ local Runtime = {
 	EventHuntActive = false,
 	ActiveEventName = "",
 	PrevScopeAreaBeforeEvent = "",
+	SyncingScopeUi = false,
 	LastEventCheckAt = 0,
+	LastEventCountdown = "",
+	LastQuestStatus = "",
+	LastQuestCheckAt = 0,
+	LastSellAt = 0,
 	EventCheckRunning = false,
 	LastMutationText = "",
 	IndexGen = 0,
@@ -404,13 +430,25 @@ local function safeSetLabel(labelHandle, text, cacheKey)
 		return
 	end
 	if labelHandle ~= nil and typeof(labelHandle.Set) == "function" then
+		local prevId = safeGetIdentity()
+		if ExecIdentity ~= nil and prevId ~= ExecIdentity then
+			safeSetIdentity(ExecIdentity)
+		end
 		local ok, err = pcall(function()
 			labelHandle:Set(text)
 		end)
+		if ExecIdentity ~= nil and prevId ~= nil and prevId ~= ExecIdentity then
+			safeSetIdentity(prevId)
+		end
 		if ok then
 			Runtime[cacheKey] = text
 		else
-			warn("HuntHub label update failed: " .. tostring(err))
+			local now = os.clock()
+			local failKey = "Label." .. tostring(cacheKey)
+			if Runtime.RemoteFailAt[failKey] == nil or now >= Runtime.RemoteFailAt[failKey] then
+				Runtime.RemoteFailAt[failKey] = now + 10
+				warn("HuntHub label update failed: " .. tostring(err))
+			end
 		end
 	end
 end
@@ -425,6 +463,28 @@ end
 
 local function setMutationSelectedLabel()
 	safeSetLabel(Runtime.Elements.MutationsLabel, "Selected: " .. formatSelectedMutations(), "LastMutationText")
+end
+
+local function setScopeAreaDropdownUi(choice)
+	local drop = Runtime.Elements.ScopeArea
+	if drop == nil or typeof(drop.Set) ~= "function" or Runtime.Unloaded then
+		return
+	end
+	Runtime.SyncingScopeUi = true
+	pcall(function()
+		drop:Set({ choice })
+	end)
+	Runtime.SyncingScopeUi = false
+end
+
+local function formatCountdown(seconds)
+	local s = math.max(0, math.floor(seconds))
+	if s >= 3600 then
+		return string.format("%dh %dm", math.floor(s / 3600), math.floor((s % 3600) / 60))
+	elseif s >= 60 then
+		return string.format("%dm %02ds", math.floor(s / 60), s % 60)
+	end
+	return string.format("%ds", s)
 end
 
 local function formatShortNumber(n)
@@ -480,9 +540,16 @@ end
 
 local function safeSetElement(elem, value)
 	if elem ~= nil and typeof(elem.Set) == "function" then
+		local prevId = safeGetIdentity()
+		if ExecIdentity ~= nil and prevId ~= ExecIdentity then
+			safeSetIdentity(ExecIdentity)
+		end
 		local ok, err = pcall(function()
 			elem:Set(value)
 		end)
+		if ExecIdentity ~= nil and prevId ~= nil and prevId ~= ExecIdentity then
+			safeSetIdentity(prevId)
+		end
 		if not ok then
 			warn("HuntHub element set failed: " .. tostring(err))
 		end
@@ -517,6 +584,8 @@ end
 local syncEventHuntState = nil
 local applyScopeArea = nil
 local refreshIndexPlan = nil
+local updateEventCountdownLabel = nil
+local updateQuestStatusLabel = nil
 
 local function startStatusRenderer()
 	Runtime.StatusGen = Runtime.StatusGen + 1
@@ -541,6 +610,13 @@ local function startStatusRenderer()
 						setIndexStatus("Err: " .. string.sub(tostring(err), 1, 40))
 					end
 				end)
+			end
+			if typeof(updateEventCountdownLabel) == "function" then
+				pcall(updateEventCountdownLabel)
+			end
+			if now - Runtime.LastQuestCheckAt >= 2.0 and typeof(updateQuestStatusLabel) == "function" then
+				Runtime.LastQuestCheckAt = now
+				pcall(updateQuestStatusLabel)
 			end
 			local composed = "Status: " .. composeStatusText()
 			safeSetLabel(Runtime.Elements.StatusLabel, composed, "LastRenderedStatus")
@@ -2339,6 +2415,7 @@ local function startAutoHuntLoop()
 		while valid() do
 			trySkipCutscene()
 			if LocalPlayer:GetAttribute("AfkTraining") == true then
+				stopAutoTrainSession(false)
 				stopWalkNow()
 				setStatusField("Hunt", "Hunting | Leaving AfkStation")
 				local left = ensureLeftAfk(valid, 3)
@@ -2512,6 +2589,7 @@ local function restoreAfterEvent()
 		local prev = Runtime.PrevScopeAreaBeforeEvent
 		Runtime.PrevScopeAreaBeforeEvent = ""
 		State.ScopeArea = prev
+		setScopeAreaDropdownUi(prev)
 		if typeof(applyScopeArea) == "function" then
 			applyScopeArea(prev)
 		end
@@ -2525,6 +2603,84 @@ local function restoreAfterEvent()
 		startAutoTrainLoop(false)
 	else
 		startAutoHuntLoop()
+	end
+end
+
+updateEventCountdownLabel = function()
+	local cur = getActiveWeatherEvent()
+	if cur ~= nil and typeof(cur.Name) == "string" and cur.Name ~= "" then
+		local clockMod = loadSharedModule("Clock")
+		local nowTime = os.time()
+		if clockMod ~= nil and typeof(clockMod.now) == "function" then
+			local okN, cN = pcall(clockMod.now)
+			if okN and isFiniteNumber(cN) then
+				nowTime = cN
+			end
+		end
+		if isFiniteNumber(cur.Until) and cur.Until > nowTime then
+			safeSetLabel(Runtime.Elements.EventCountdownLabel, "Event: " .. cur.Name .. " ACTIVE (" .. formatCountdown(cur.Until - nowTime) .. ")", "LastEventCountdown")
+		else
+			safeSetLabel(Runtime.Elements.EventCountdownLabel, "Event: " .. cur.Name .. " ACTIVE", "LastEventCountdown")
+		end
+		return
+	end
+	local weather = loadSharedModule("Weather")
+	local clockMod = loadSharedModule("Clock")
+	if weather ~= nil and typeof(weather.nextStart) == "function" then
+		local okNext, startAt, nextEv = pcall(weather.nextStart)
+		if okNext and isFiniteNumber(startAt) and typeof(nextEv) == "table" and typeof(nextEv.Name) == "string" then
+			local nowTime = os.time()
+			if clockMod ~= nil and typeof(clockMod.now) == "function" then
+				local okN, cN = pcall(clockMod.now)
+				if okN and isFiniteNumber(cN) then
+					nowTime = cN
+				end
+			end
+			safeSetLabel(Runtime.Elements.EventCountdownLabel, "Next: " .. nextEv.Name .. " in " .. formatCountdown(startAt - nowTime), "LastEventCountdown")
+			return
+		end
+	end
+	safeSetLabel(Runtime.Elements.EventCountdownLabel, "Event: None scheduled", "LastEventCountdown")
+end
+
+updateQuestStatusLabel = function()
+	local questsMod = loadSharedModule("Quests")
+	local attrName = (questsMod ~= nil and typeof(questsMod.Attribute) == "string") and questsMod.Attribute or "DailyQuests"
+	local raw = LocalPlayer:GetAttribute(attrName)
+	if typeof(raw) ~= "string" or raw == "" then
+		safeSetLabel(Runtime.Elements.QuestStatusLabel, "Quests: None / Locked", "LastQuestStatus")
+		return
+	end
+	local okDec, data = pcall(HttpService.JSONDecode, HttpService, raw)
+	if not okDec or typeof(data) ~= "table" then
+		safeSetLabel(Runtime.Elements.QuestStatusLabel, "Quests: Syncing...", "LastQuestStatus")
+		return
+	end
+	local list = data.Quests or data.List or data
+	if typeof(list) ~= "table" then
+		safeSetLabel(Runtime.Elements.QuestStatusLabel, "Quests: None", "LastQuestStatus")
+		return
+	end
+	local parts = {}
+	for _, q in ipairs(list) do
+		if typeof(q) == "table" then
+			local id = tostring(q.Id or "Quest")
+			local prog = tonumber(q.Progress or q.Count or q.Value) or 0
+			local goal = tonumber(q.Goal or q.Target) or 0
+			local done = q.Done == true or q.Claimed == true or (goal > 0 and prog >= goal)
+			if done then
+				table.insert(parts, id .. " DONE")
+			elseif goal > 0 then
+				table.insert(parts, string.format("%s %d/%d", id, math.floor(prog), math.floor(goal)))
+			else
+				table.insert(parts, id)
+			end
+		end
+	end
+	if #parts == 0 then
+		safeSetLabel(Runtime.Elements.QuestStatusLabel, "Quests: None", "LastQuestStatus")
+	else
+		safeSetLabel(Runtime.Elements.QuestStatusLabel, "Quests: " .. table.concat(parts, " | "), "LastQuestStatus")
 	end
 end
 
@@ -2551,6 +2707,7 @@ syncEventHuntState = function()
 				Runtime.EventHuntActive = true
 				Runtime.PrevScopeAreaBeforeEvent = State.ScopeArea
 				State.ScopeArea = "Max (Auto)"
+				setScopeAreaDropdownUi("Max (Auto)")
 				if typeof(applyScopeArea) == "function" then
 					Runtime.LastScopeUseAt = 0
 					applyScopeArea("Max (Auto)")
@@ -2815,53 +2972,6 @@ applyScopeArea = function(choice)
 	fireRemoteSafe("ScopeUse", frac)
 end
 
-local function resolveScopeAreaIndexByName(animalIndex, stageName)
-	if typeof(stageName) ~= "string" or stageName == "" then
-		return nil
-	end
-	local targetLower = string.lower(stageName)
-	local shownTarget = stageName
-	if animalIndex ~= nil and typeof(animalIndex.shownStage) == "function" then
-		local okS, sVal = pcall(animalIndex.shownStage, stageName)
-		if okS and typeof(sVal) == "string" and sVal ~= "" then
-			shownTarget = sVal
-		end
-	end
-	local shownLower = string.lower(shownTarget)
-	local stagesFolder = workspace:FindFirstChild("Stages")
-	local scopeReach = loadSharedModule("ScopeReach")
-	local count = #StaticScopeAreas
-	if scopeReach ~= nil and typeof(scopeReach.StageRange) == "table" and #scopeReach.StageRange > 0 then
-		count = #scopeReach.StageRange
-	end
-	for i = 1, count do
-		local fallback = StaticScopeAreas[i]
-		local fbName = fallback ~= nil and fallback[2] or ""
-		if string.lower(fbName) == targetLower or string.lower(fbName) == shownLower then
-			return i, fbName ~= "" and fbName or shownTarget
-		end
-		if stagesFolder ~= nil then
-			local st = stagesFolder:FindFirstChild("Stage" .. tostring(i))
-			if st ~= nil then
-				local attrName = st:GetAttribute("StageName")
-				if typeof(attrName) == "string" and attrName ~= "" then
-					local attrShown = attrName
-					if animalIndex ~= nil and typeof(animalIndex.shownStage) == "function" then
-						local okA, aVal = pcall(animalIndex.shownStage, attrName)
-						if okA and typeof(aVal) == "string" and aVal ~= "" then
-							attrShown = aVal
-						end
-					end
-					if string.lower(attrName) == targetLower or string.lower(attrName) == shownLower or string.lower(attrShown) == targetLower or string.lower(attrShown) == shownLower then
-						return i, attrShown
-					end
-				end
-			end
-		end
-	end
-	return nil, shownTarget
-end
-
 local function readUnlockedAnimalsAttr()
 	local set = {}
 	local raw = LocalPlayer:GetAttribute("UnlockedAnimals")
@@ -3031,6 +3141,7 @@ refreshIndexPlan = function(applyArea)
 			if areaChanged or not wasActive then
 				local targetChoice = tostring(nextAreaIdx) .. ". " .. nextAreaName
 				State.ScopeArea = targetChoice
+				setScopeAreaDropdownUi(targetChoice)
 				Runtime.LastScopeUseAt = 0
 				applyScopeArea(targetChoice)
 			end
@@ -3360,6 +3471,79 @@ local function tryUpgradeKeyboard()
 	end
 end
 
+local function trySmartSellPets()
+	local now = os.clock()
+	if now - Runtime.LastSellAt < 4.0 then
+		return
+	end
+	if typeof(Runtime.PetsSnapshot) ~= "table" or #Runtime.PetsSnapshot == 0 then
+		return
+	end
+	local petsMod = loadSharedModule("Pets")
+	local ranked = {}
+	local equippedCount = 0
+	for _, pet in ipairs(Runtime.PetsSnapshot) do
+		if typeof(pet) == "table" then
+			table.insert(ranked, pet)
+			if pet.Equipped == true then
+				equippedCount = equippedCount + 1
+			end
+		end
+	end
+	if #ranked == 0 then
+		return
+	end
+	if petsMod ~= nil and typeof(petsMod.byRank) == "function" then
+		local sortOk = pcall(table.sort, ranked, petsMod.byRank)
+		if not sortOk then
+			table.sort(ranked, function(a, b)
+				return (tonumber(a.Sell) or 0) > (tonumber(b.Sell) or 0)
+			end)
+		end
+	else
+		table.sort(ranked, function(a, b)
+			return (tonumber(a.Sell) or 0) > (tonumber(b.Sell) or 0)
+		end)
+	end
+	local cap = math.max(tonumber(Runtime.MaxEquipped) or 0, equippedCount, 8)
+	if #ranked <= cap then
+		return
+	end
+	local protectedIds = {}
+	for i = 1, math.min(cap, #ranked) do
+		local p = ranked[i]
+		if p.Id ~= nil then
+			protectedIds[p.Id] = true
+		end
+	end
+	local toSell = {}
+	for i = cap + 1, #ranked do
+		local p = ranked[i]
+		if p.Id ~= nil and not protectedIds[p.Id] and p.Equipped ~= true and p.Limited ~= true and p.Locked ~= true and p.Favorite ~= true then
+			table.insert(toSell, p.Id)
+		end
+	end
+	if #toSell == 0 then
+		return
+	end
+	Runtime.LastSellAt = now
+	if equippedCount < cap then
+		fireEquipBest()
+		task.wait(0.3)
+		if Runtime.Unloaded or not State.AutoSellPets then
+			return
+		end
+	end
+	local maxBatch = math.min(#toSell, 15)
+	for i = 1, maxBatch do
+		if Runtime.Unloaded or not State.AutoSellPets then
+			return
+		end
+		fireRemoteSafe("EggAction", "Sell", toSell[i])
+		task.wait(0.15)
+	end
+end
+
 local function startExtrasLoop()
 	Runtime.ExtraGen = Runtime.ExtraGen + 1
 	local myGen = Runtime.ExtraGen
@@ -3368,7 +3552,7 @@ local function startExtrasLoop()
 	if Runtime.Unloaded then
 		return
 	end
-	if not (State.AutoOfflineClaim or State.AutoDeskUpgrade or State.AutoPenUpgrade or State.AutoFreeChest or State.AutoKeyboard) then
+	if not (State.AutoOfflineClaim or State.AutoDeskUpgrade or State.AutoPenUpgrade or State.AutoFreeChest or State.AutoKeyboard or State.AutoSellPets) then
 		return
 	end
 	Runtime.ExtraTask = task.spawn(function()
@@ -3379,6 +3563,9 @@ local function startExtrasLoop()
 		if State.AutoFreeChest then
 			tryClaimFreeChest()
 		end
+		if State.AutoSellPets then
+			requestPetSync()
+		end
 		while not Runtime.Unloaded and myGen == Runtime.ExtraGen do
 			if State.AutoPenUpgrade then
 				tryUpgradePen()
@@ -3388,6 +3575,9 @@ local function startExtrasLoop()
 			end
 			if State.AutoKeyboard then
 				tryUpgradeKeyboard()
+			end
+			if State.AutoSellPets then
+				trySmartSellPets()
 			end
 			if State.AutoFreeChest and LocalPlayer:GetAttribute("FreeChestClaimed") ~= true then
 				tryClaimFreeChest()
@@ -3523,6 +3713,7 @@ local function resetAllDefaults()
 	setMutationSelectedLabel()
 	safeSetElement(el.AutoCompleteIndex, Defaults.AutoCompleteIndex)
 	safeSetElement(el.AutoEquipBest, Defaults.AutoEquipBest)
+	safeSetElement(el.AutoSellPets, Defaults.AutoSellPets)
 	safeSetElement(el.AutoKeyboard, Defaults.AutoKeyboard)
 	safeSetElement(el.AutoPenUpgrade, Defaults.AutoPenUpgrade)
 	safeSetElement(el.AutoDeskUpgrade, Defaults.AutoDeskUpgrade)
@@ -3597,8 +3788,15 @@ local function cleanup()
 	Runtime.EventHuntActive = false
 	Runtime.ActiveEventName = ""
 	Runtime.PrevScopeAreaBeforeEvent = ""
+	Runtime.SyncingScopeUi = false
 	Runtime.LastEventCheckAt = 0
+	Runtime.LastEventCountdown = ""
+	Runtime.LastQuestStatus = ""
+	Runtime.LastQuestCheckAt = 0
+	Runtime.LastSellAt = 0
 	Runtime.LastMutationText = ""
+	Runtime.LastIndexStatus = ""
+	Runtime.LastIndexCheckAt = 0
 	Runtime.EventCheckRunning = false
 	Runtime.IndexGen = Runtime.IndexGen + 1
 	Runtime.IndexActive = false
@@ -3720,6 +3918,7 @@ local SettingsTab = Window:CreateTab("Settings", 0)
 
 HuntTab:CreateSection("Hunt")
 Runtime.Elements.StatusLabel = HuntTab:CreateLabel("Status: Idle")
+Runtime.Elements.EventCountdownLabel = HuntTab:CreateLabel("Event: Checking...")
 
 local ScopeAreaChoices = getStaticScopeAreaList()
 
@@ -3784,6 +3983,12 @@ Runtime.Elements.AutoTrain = HuntTab:CreateToggle({
 		end
 		State.AutoTrain = value == true
 		if State.AutoTrain then
+			if State.AutoHunt then
+				State.AutoHunt = false
+				Runtime.Resetting = true
+				safeSetElement(Runtime.Elements.AutoHunt, false)
+				Runtime.Resetting = false
+			end
 			task.spawn(function()
 				startAutoTrainLoop(false)
 			end)
@@ -3805,7 +4010,20 @@ Runtime.Elements.AutoHunt = HuntTab:CreateToggle({
 			return
 		end
 		State.AutoHunt = value == true
-		task.spawn(startAutoHuntLoop)
+		if State.AutoHunt then
+			if State.AutoTrain then
+				State.AutoTrain = false
+				Runtime.Resetting = true
+				safeSetElement(Runtime.Elements.AutoTrain, false)
+				Runtime.Resetting = false
+			end
+			task.spawn(function()
+				stopAutoTrainSession(true)
+				startAutoHuntLoop()
+			end)
+		else
+			task.spawn(startAutoHuntLoop)
+		end
 	end),
 })
 
@@ -3900,6 +4118,19 @@ Runtime.Elements.AutoEquipBest = PetsTab:CreateToggle({
 	end),
 })
 
+Runtime.Elements.AutoSellPets = PetsTab:CreateToggle({
+	Name = "Auto Sell (Keep Top/Equipped)",
+	CurrentValue = State.AutoSellPets,
+	Flag = "AutoSellPets",
+	Callback = safeCallback("AutoSellPets", function(value)
+		if Runtime.Resetting then
+			return
+		end
+		State.AutoSellPets = value == true
+		task.spawn(startExtrasLoop)
+	end),
+})
+
 PetsTab:CreateSection("Scope")
 Runtime.Elements.ScopeArea = PetsTab:CreateDropdown({
 	Name = "Scope Area",
@@ -3908,7 +4139,7 @@ Runtime.Elements.ScopeArea = PetsTab:CreateDropdown({
 	MultipleOptions = false,
 	Flag = "ScopeArea",
 	Callback = safeCallback("ScopeArea", function(option)
-		if Runtime.Resetting then
+		if Runtime.Resetting or Runtime.SyncingScopeUi then
 			return
 		end
 		local selected = validateChoice(option, Runtime.ScopeAreaOptions, Defaults.ScopeArea)
@@ -4001,6 +4232,9 @@ Runtime.Elements.LuckySwitch = ExtrasTab:CreateToggle({
 		end)
 	end),
 })
+
+ExtrasTab:CreateSection("Daily Quests")
+Runtime.Elements.QuestStatusLabel = ExtrasTab:CreateLabel("Quests: Checking...")
 
 SettingsTab:CreateSection("Safety")
 Runtime.Elements.AntiAfk = SettingsTab:CreateToggle({
