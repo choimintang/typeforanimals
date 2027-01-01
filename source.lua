@@ -6,8 +6,12 @@ local LocalPlayer = Players.LocalPlayer
 assert(LocalPlayer ~= nil, "HuntHub: LocalPlayer unavailable")
 
 local function safeGetIdentity()
-	if typeof(getthreadidentity) == "function" then
-		local ok, id = pcall(getthreadidentity)
+	local fn = (typeof(getthreadidentity) == "function" and getthreadidentity)
+		or (typeof(getidentity) == "function" and getidentity)
+		or (typeof(syn) == "table" and typeof(syn.get_thread_identity) == "function" and syn.get_thread_identity)
+		or nil
+	if fn ~= nil then
+		local ok, id = pcall(fn)
 		if ok and typeof(id) == "number" then
 			return id
 		end
@@ -16,12 +20,29 @@ local function safeGetIdentity()
 end
 
 local function safeSetIdentity(id)
-	if id ~= nil and typeof(setthreadidentity) == "function" then
-		pcall(setthreadidentity, id)
+	if id == nil then
+		return
+	end
+	local fn = (typeof(setthreadidentity) == "function" and setthreadidentity)
+		or (typeof(setidentity) == "function" and setidentity)
+		or (typeof(syn) == "table" and typeof(syn.set_thread_identity) == "function" and syn.set_thread_identity)
+		or nil
+	if fn ~= nil then
+		pcall(fn, id)
 	end
 end
 
 local ExecIdentity = safeGetIdentity()
+
+local function restoreExecIdentity(targetId)
+	local desired = targetId or ExecIdentity
+	if desired ~= nil then
+		local cur = safeGetIdentity()
+		if cur ~= desired then
+			safeSetIdentity(desired)
+		end
+	end
+end
 
 local function safeGetEnv()
 	if typeof(getgenv) == "function" then
@@ -506,9 +527,7 @@ local function withExecIdentity(fn)
 		safeSetIdentity(ExecIdentity)
 	end
 	local ok, result = pcall(fn)
-	if ExecIdentity ~= nil and prevId ~= nil and prevId ~= ExecIdentity then
-		safeSetIdentity(prevId)
-	end
+	restoreExecIdentity(prevId or ExecIdentity)
 	return ok, result
 end
 
@@ -834,7 +853,9 @@ local function loadSharedModule(modName)
 		Runtime.SharedFailAt[modName] = now + 5
 		return nil
 	end
+	local prevId = safeGetIdentity()
 	local ok, result = pcall(require, mod)
+	restoreExecIdentity(prevId or ExecIdentity)
 	if not ok or typeof(result) ~= "table" then
 		Runtime.SharedFailAt[modName] = now + 5
 		logRemoteError("Shared." .. modName, result)
@@ -866,7 +887,9 @@ local function loadClientModule(modName)
 		Runtime.ClientFailAt[modName] = now + 5
 		return nil
 	end
+	local prevId = safeGetIdentity()
 	local ok, result = pcall(require, mod)
+	restoreExecIdentity(prevId or ExecIdentity)
 	if not ok or typeof(result) ~= "table" then
 		Runtime.ClientFailAt[modName] = now + 5
 		logRemoteError("Client." .. modName, result)
@@ -4710,6 +4733,7 @@ hotReloadScript = function()
 	end
 	notifyUser("Hot Reload", "Fetching latest v" .. SCRIPT_VERSION .. "+ from GitHub...", 3)
 	task.spawn(function()
+		restoreExecIdentity()
 		local okFetch, src = pcall(function()
 			return game:HttpGet(REMOTE_SOURCE_URL .. "?t=" .. tostring(math.floor(os.time())))
 		end)
@@ -5362,7 +5386,8 @@ local UpgradesTab = Window:CreateTab("Upgrades", 0)
 local ExtrasTab = Window:CreateTab("Extras", 0)
 local SettingsTab = Window:CreateTab("Settings", 0)
 
-local ScopeAreaChoices = buildScopeAreaList()
+local ScopeAreaChoices = getStaticScopeAreaList()
+restoreExecIdentity()
 
 HuntTab:CreateSection("Live Dashboard")
 Runtime.Elements.StatusLabel = HuntTab:CreateLabel("Status: Idle")
