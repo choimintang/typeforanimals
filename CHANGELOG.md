@@ -6,6 +6,17 @@ All notable changes to **Hunt Hub** are documented in this file.
 
 - Testing and upcoming features live on the `dev` branch before merging into `main`.
 
+## [2.0.1] - 2027-01-01
+
+### Fixed
+- **Mode Toggle & `LoadConfiguration()` Race:** Unified `AutoCycle`, `AutoTrain`, and `AutoHunt` toggle callbacks under `reconcileActiveMode()` so saved `false` toggles firing after a saved `true` toggle in `pairs()` order can no longer cancel the enabled mode.
+- **Target Reach Mismatch & Livelock:** Removed the speculative `edgeZ` shortcut in `findBestTarget()` in favor of `ScopeReach.canShoot`, added `SkipIds` backoff on reach mismatch in `fireAtTarget()`, and moved `HerdShoot` ahead of `ShotFx`.
+- **Index `ScopeArea` Restoration & Sync:** Saved/restored `PrevScopeAreaBeforeIndex` across `AutoCompleteIndex` and Event overrides, and kept `ScopeUse` re-sync active during Index override on `ScopePoints` growth.
+- **Wakeup & Watcher Leak Fixes:** Tracked per-thread wake cleanups in `Runtime.WakeCleanups` (invoked on `cancelThread()` and `cleanup()`), and tracked `HerdViewConn` / `LensWatchConns` separately from `Runtime.Connections` with direct disconnect in `cleanup()`.
+- **Bounded Tier Lookup:** Replaced negative `TierLabelCache` entries with a bounded lowercase `TierLookupMap` built once from `Eggs.TierRank` and `Eggs.TierShown`.
+- **Explicit Scope Changes & Type/Hunt Edge Cases:** Scoped `applyScopeArea()`'s `0.12s` throttle to `silent == true` only, cleared stale `type` in-flight state on `startAutoTypeLoop()` restart, rejected `"closed"` early in `submitWordToTypeHunt()`, and hoisted `arriveDist` from `Herd.ShotReach` before the walk distance check in `startAutoHuntLoop()`.
+- **Hot-Reload & Loop Isolation:** Added `ReloadInProgress` re-entrancy guard, `pcall(loadstring)`, and post-yield unload checks in `hotReloadScript()`; added `safeSortPets()` (`isFiniteNumber` + `pcall`) for `bindPetListeners()`/`trySmartSellPets()` and isolated every `startExtrasLoop()` step with `pcall`.
+
 ## [2.0.0] - 2027-01-01
 
 ### Added

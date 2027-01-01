@@ -247,6 +247,7 @@ local Runtime = {
 	EventHuntActive = false,
 	ActiveEventName = "",
 	PrevScopeAreaBeforeEvent = "",
+	PrevScopeAreaBeforeIndex = "",
 	LastEventCheckAt = 0,
 	LastQuestStatus = "",
 	LastSellAt = 0,
@@ -357,17 +358,19 @@ local Runtime = {
 	LastTargetSummary = "",
 	AnimalMetaCache = {},
 	StageZBoundsCache = {},
-	TierLabelCache = {},
+	TierLookupMap = nil,
 	HerdViewCache = nil,
 	HerdViewConn = nil,
 	LensWatchInst = nil,
 	LensWatchConns = {},
 	HuntWakeSignal = Instance.new("BindableEvent"),
 	TypeWakeSignal = Instance.new("BindableEvent"),
+	WakeCleanups = {},
 	HuntWakeSeq = 0,
 	TypeWakeSeq = 0,
 	SyncCounts = { Areas = 0, Tiers = 0, Sizes = 0, Mutations = 0 },
 	SyncInProgress = false,
+	ReloadInProgress = false,
 	Window = nil,
 	Rayfield = nil,
 	Elements = {},
@@ -664,6 +667,11 @@ end
 
 local function cancelThread(handle)
 	if typeof(handle) == "thread" and handle ~= coroutine.running() then
+		local wakeClean = Runtime.WakeCleanups[handle]
+		if wakeClean ~= nil then
+			Runtime.WakeCleanups[handle] = nil
+			pcall(wakeClean)
+		end
 		local ok, err = pcall(task.cancel, handle)
 		if not ok then
 			warn("HuntHub task cancel failed: " .. tostring(err))
@@ -677,6 +685,7 @@ local refreshIndexPlan = nil
 local updateQuestStatusLabel = nil
 local syncLiveGameData = nil
 local hotReloadScript = nil
+local reconcileActiveMode = nil
 
 local function wakeHuntLoop()
 	Runtime.HuntWakeSeq = Runtime.HuntWakeSeq + 1
@@ -707,34 +716,38 @@ local function waitWake(signal, maxSeconds, isStillValid)
 	local resumed = false
 	local conn = nil
 	local timer = nil
+	local function cleanupWake()
+		resumed = true
+		if Runtime.WakeCleanups[co] == cleanupWake then
+			Runtime.WakeCleanups[co] = nil
+		end
+		if conn ~= nil then
+			local c = conn
+			conn = nil
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		if timer ~= nil and timer ~= coroutine.running() then
+			local t = timer
+			timer = nil
+			pcall(task.cancel, t)
+		end
+	end
 	local function resumeNow()
 		if resumed then
 			return
 		end
-		resumed = true
-		if conn ~= nil then
-			conn:Disconnect()
-			conn = nil
-		end
-		if timer ~= nil and timer ~= coroutine.running() then
-			pcall(task.cancel, timer)
-			timer = nil
-		end
+		cleanupWake()
 		if coroutine.status(co) == "suspended" then
 			pcall(task.spawn, co)
 		end
 	end
+	Runtime.WakeCleanups[co] = cleanupWake
 	conn = signal.Event:Connect(resumeNow)
 	timer = task.delay(maxSeconds, resumeNow)
 	coroutine.yield()
-	if conn ~= nil then
-		conn:Disconnect()
-		conn = nil
-	end
-	if timer ~= nil and timer ~= coroutine.running() then
-		pcall(task.cancel, timer)
-		timer = nil
-	end
+	cleanupWake()
 end
 
 local function formatUptime(sec)
@@ -2191,7 +2204,6 @@ local function ensureHerdViewWatcher()
 			end)
 			if okConn and conn ~= nil then
 				Runtime.HerdViewConn = conn
-				table.insert(Runtime.Connections, conn)
 			end
 		end
 	end
@@ -2420,17 +2432,6 @@ local function findBestTarget()
 	if selectedAreaIdx > 0 and next(Runtime.StageZBoundsCache) == nil then
 		rebuildStageZBoundsCache()
 	end
-	-- Hoist ScopeReach edge Z once per scan instead of calling pcall(scopeReach.canShoot) per pet.
-	local edgeZ = nil
-	if typeof(scopeReach.edge) == "function" and typeof(scopeReach.zoomOf) == "function" then
-		local okZ, zoomVal = pcall(scopeReach.zoomOf, LocalPlayer)
-		if okZ and isFiniteNumber(zoomVal) then
-			local okE, eVal = pcall(scopeReach.edge, zoomVal)
-			if okE and isFiniteNumber(eVal) then
-				edgeZ = eVal
-			end
-		end
-	end
 	local leftX = (herd ~= nil and isFiniteNumber(herd.LeftX)) and herd.LeftX or nil
 	local priority = State.TargetPriority or Defaults.TargetPriority
 	local indexOverride = isIndexHuntOverrideActive()
@@ -2485,15 +2486,9 @@ local function findBestTarget()
 		if leftX ~= nil and math.abs(hitPos.X) > leftX then
 			continue
 		end
-		if edgeZ ~= nil then
-			if hitPos.Z >= edgeZ then
-				continue
-			end
-		else
-			local shootOk, canShoot = pcall(scopeReach.canShoot, LocalPlayer, hitPos.Z)
-			if not shootOk or canShoot ~= true then
-				continue
-			end
+		local shootOk, canShoot = pcall(scopeReach.canShoot, LocalPlayer, hitPos.Z)
+		if not shootOk or canShoot ~= true then
+			continue
 		end
 		if selectedAreaIdx > 0 and not isTargetInSelectedArea(child, hitPos, scopeReach, eggs, selectedAreaIdx, meta) then
 			continue
@@ -2623,11 +2618,13 @@ local function fireAtTarget()
 		return 0.2
 	end
 	if targetModel.Parent == nil or targetModel:GetAttribute("HerdId") ~= herdId then
-		return 0.015
+		Runtime.SkipIds[herdId] = os.clock() + 0.5
+		return 0.05
 	end
 	local shootCheckOk, inReach = pcall(scopeReach.canShoot, LocalPlayer, hitPos.Z)
 	if not shootCheckOk or inReach ~= true then
-		return 0.015
+		Runtime.SkipIds[herdId] = os.clock() + 0.5
+		return 0.05
 	end
 	local shotNow = os.clock()
 	Runtime.InputOwner = "shoot"
@@ -2638,7 +2635,6 @@ local function fireAtTarget()
 		startedAt = shotNow,
 	}
 	Runtime.LastInputAt = shotNow
-	fireRemoteSafe("ShotFx", hitPos)
 	local useLucky = State.LuckySwitch == true
 	local shootOk = fireRemoteSafe("HerdShoot", herdId, useLucky)
 	if not shootOk then
@@ -2646,6 +2642,7 @@ local function fireAtTarget()
 		setStatusField("Hunt", "Hunting | HerdShoot failed")
 		return 0.4
 	end
+	fireRemoteSafe("ShotFx", hitPos)
 	local pendingGap = (herd ~= nil and isFiniteNumber(herd.KillLock)) and math.max(3, herd.KillLock) or 4
 	Runtime.PendingIds[herdId] = shotNow + pendingGap
 	Runtime.NextShotAt = shotNow + shotCooldown + math.clamp(Runtime.AdaptiveShotMargin or 0.015, 0.01, 0.15)
@@ -2674,45 +2671,48 @@ local function waitInterruptibleHunt(myGen, seconds)
 	end
 end
 
-local function resolveTierFromLabel(rawText)
-	if typeof(rawText) ~= "string" or rawText == "" then
-		return nil
+local function getTierLookupMap(eggs)
+	if Runtime.TierLookupMap ~= nil then
+		return Runtime.TierLookupMap
 	end
-	local cached = Runtime.TierLabelCache[rawText]
-	if cached ~= nil then
-		return cached ~= false and cached or nil
-	end
-	local cleaned = string.gsub(rawText, "<[^>]->", "")
-	cleaned = string.match(cleaned, "^%s*(.-)%s*$")
-	if cleaned == nil or cleaned == "" then
-		Runtime.TierLabelCache[rawText] = false
-		return nil
-	end
-	local eggs = loadSharedModule("Eggs")
 	if eggs == nil or typeof(eggs.TierRank) ~= "table" then
 		return nil
 	end
-	if eggs.TierRank[cleaned] ~= nil then
-		Runtime.TierLabelCache[rawText] = cleaned
-		return cleaned
-	end
-	local lowerCleaned = string.lower(cleaned)
+	local map = {}
 	if typeof(eggs.TierShown) == "table" then
 		for tierKey, shownText in pairs(eggs.TierShown) do
-			if typeof(shownText) == "string" and string.lower(shownText) == lowerCleaned and eggs.TierRank[tierKey] ~= nil then
-				Runtime.TierLabelCache[rawText] = tierKey
-				return tierKey
+			if typeof(tierKey) == "string" and typeof(shownText) == "string" and eggs.TierRank[tierKey] ~= nil then
+				map[string.lower(shownText)] = tierKey
 			end
 		end
 	end
 	for tierKey in pairs(eggs.TierRank) do
-		if typeof(tierKey) == "string" and string.lower(tierKey) == lowerCleaned then
-			Runtime.TierLabelCache[rawText] = tierKey
-			return tierKey
+		if typeof(tierKey) == "string" then
+			map[string.lower(tierKey)] = tierKey
 		end
 	end
-	Runtime.TierLabelCache[rawText] = false
-	return nil
+	Runtime.TierLookupMap = map
+	return map
+end
+
+local function resolveTierFromLabel(rawText)
+	if typeof(rawText) ~= "string" or rawText == "" then
+		return nil
+	end
+	local cleaned = string.gsub(rawText, "<[^>]->", "")
+	cleaned = string.match(cleaned, "^%s*(.-)%s*$")
+	if cleaned == nil or cleaned == "" then
+		return nil
+	end
+	local eggs = loadSharedModule("Eggs")
+	local tierMap = getTierLookupMap(eggs)
+	if tierMap == nil then
+		return nil
+	end
+	if eggs.TierRank[cleaned] ~= nil then
+		return cleaned
+	end
+	return tierMap[string.lower(cleaned)]
 end
 
 local function isGuiChainVisible(inst, stopAt)
@@ -2944,6 +2944,9 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 	if autoEnter then
 		local enteredNow, enterNowWhy = hasTypeStartedEnter(attempt, gui, lens)
 		if enteredNow then
+			if enterNowWhy == "closed" then
+				return false, "closed"
+			end
 			return true, "autoenter_" .. tostring(enterNowWhy)
 		end
 		task.wait(0.02)
@@ -2952,6 +2955,9 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 		end
 		local entered, enterWhy = hasTypeStartedEnter(attempt, gui, lens)
 		if entered then
+			if enterWhy == "closed" then
+				return false, "closed"
+			end
 			return true, "autoenter_" .. tostring(enterWhy)
 		end
 		local okPost, postTxt = pcall(function()
@@ -2963,8 +2969,11 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 		return false, "autoenter_miss"
 	end
 	-- AutoEnter is off: check whether onText accepted the word (or nudged/cleared it to "").
-	local enteredNow = hasTypeStartedEnter(attempt, gui, lens)
+	local enteredNow, enterNowWhy = hasTypeStartedEnter(attempt, gui, lens)
 	if enteredNow then
+		if enterNowWhy == "closed" then
+			return false, "closed"
+		end
 		return true, "already_entered"
 	end
 	local okAfterSet, afterSetText = pcall(function()
@@ -2997,7 +3006,11 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 				if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 					return false, "cancelled"
 				end
-				if hasTypeStartedEnter(attempt, gui, lens) then
+				local capEntered, capWhy = hasTypeStartedEnter(attempt, gui, lens)
+				if capEntered then
+					if capWhy == "closed" then
+						return false, "closed"
+					end
 					return true, "capture_entered"
 				end
 				local okT, curT = pcall(function()
@@ -3010,14 +3023,22 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 					if not resetOk then
 						return false, "set failed"
 					end
-					if hasTypeStartedEnter(attempt, gui, lens) then
+					local resetEntered, resetWhy = hasTypeStartedEnter(attempt, gui, lens)
+					if resetEntered then
+						if resetWhy == "closed" then
+							return false, "closed"
+						end
 						return true, "capture_entered"
 					end
 					task.wait(0.015)
 					if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 						return false, "cancelled"
 					end
-					if hasTypeStartedEnter(attempt, gui, lens) then
+					local postEntered, postWhy = hasTypeStartedEnter(attempt, gui, lens)
+					if postEntered then
+						if postWhy == "closed" then
+							return false, "closed"
+						end
 						return true, "capture_entered"
 					end
 				end
@@ -3067,8 +3088,11 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 		if not typeStillValid() then
 			return false, "cancelled"
 		end
-		local entered = hasTypeStartedEnter(attempt, gui, lens)
+		local entered, enterWhy = hasTypeStartedEnter(attempt, gui, lens)
 		if entered then
+			if enterWhy == "closed" then
+				return false, "closed"
+			end
 			return true, method
 		end
 		local okT, curT = pcall(function()
@@ -3205,7 +3229,6 @@ local function ensureLensWatcher(lens)
 	end)
 	if okV and visConn ~= nil then
 		table.insert(Runtime.LensWatchConns, visConn)
-		table.insert(Runtime.Connections, visConn)
 	end
 	local okD, descConn = pcall(function()
 		return lens.DescendantAdded:Connect(function(inst)
@@ -3216,7 +3239,6 @@ local function ensureLensWatcher(lens)
 	end)
 	if okD and descConn ~= nil then
 		table.insert(Runtime.LensWatchConns, descConn)
-		table.insert(Runtime.Connections, descConn)
 	end
 end
 
@@ -3226,12 +3248,14 @@ local function startAutoTypeLoop()
 	Runtime.TypeStuckSince = 0
 	cancelThread(Runtime.TypeTask)
 	Runtime.TypeTask = nil
+	if Runtime.InFlight ~= nil and Runtime.InFlight.kind == "type" then
+		clearInFlight()
+	end
+	Runtime.LastSubmittedWord = ""
+	Runtime.LastSubmittedAt = 0
 	if not isHuntActive() or Runtime.Unloaded then
 		if Runtime.InputOwner == "type" then
 			Runtime.InputOwner = "none"
-		end
-		if Runtime.InFlight ~= nil and Runtime.InFlight.kind == "type" then
-			clearInFlight()
 		end
 		setStatusField("Type", "")
 		return
@@ -3375,7 +3399,7 @@ local function startAutoTypeLoop()
 								if submitMethod == "miss" or submitMethod == "no_target" or submitMethod == "autoenter_miss" then
 									Runtime.TypeSkipWords[word] = os.clock() + 1.2
 									task.wait(0.25)
-								elseif submitMethod ~= "cancelled" and submitMethod ~= "busy" then
+								elseif submitMethod ~= "cancelled" and submitMethod ~= "busy" and submitMethod ~= "closed" then
 									Runtime.TypeSkipWords[word] = os.clock() + 1.5
 									task.wait(0.2)
 								else
@@ -3489,10 +3513,13 @@ local function startAutoHuntLoop()
 					waitInterruptibleHunt(myGen, 0.5)
 				else
 					local linePos, dist, lineErr = getNearestScopeLine(hrp.Position)
+					local herd = loadSharedModule("Herd")
+					local maxArrive = (herd ~= nil and isFiniteNumber(herd.ShotReach)) and math.max(2, herd.ShotReach - 1) or 4
+					local arriveDist = math.min(4, maxArrive)
 					if linePos == nil then
 						setStatusField("Hunt", "Hunting | " .. tostring(lineErr))
 						waitInterruptibleHunt(myGen, 1.0)
-					elseif dist > 4 then
+					elseif dist > arriveDist then
 						local detour = getScopeDetourWaypoint(hrp.Position, linePos)
 						if detour ~= nil then
 							walkToPos(detour, 3, 10, State.AutoCycle and nil or "Hunt", "Hunting | Routing around desk", valid, false)
@@ -3500,9 +3527,7 @@ local function startAutoHuntLoop()
 								break
 							end
 						end
-						local herd = loadSharedModule("Herd")
-						local maxArrive = (herd ~= nil and isFiniteNumber(herd.ShotReach)) and math.max(2, herd.ShotReach - 1) or 4
-						local arrived, walkMsg = walkToPos(linePos, math.min(4, maxArrive), 18, State.AutoCycle and nil or "Hunt", "Hunting | Walking to line", valid, false)
+						local arrived, walkMsg = walkToPos(linePos, arriveDist, 18, State.AutoCycle and nil or "Hunt", "Hunting | Walking to line", valid, false)
 						if not valid() then
 							break
 						end
@@ -3649,33 +3674,80 @@ local function startAutoCycleLoop()
 	end)
 end
 
-local function restoreAfterEvent()
-	if Runtime.PrevScopeAreaBeforeEvent ~= "" then
-		local prev = Runtime.PrevScopeAreaBeforeEvent
-		Runtime.PrevScopeAreaBeforeEvent = ""
-		State.ScopeArea = prev
-		setScopeAreaDropdownUi(prev)
-		if typeof(applyScopeArea) == "function" then
-			Runtime.LastScopeUseAt = 0
-			applyScopeArea(prev)
-		end
+reconcileActiveMode = function()
+	if Runtime.Unloaded then
+		return
 	end
+	if isEventHuntOverrideActive() or isIndexHuntOverrideActive() then
+		if not State.AutoCycle then
+			Runtime.CycleGen = Runtime.CycleGen + 1
+			cancelThread(Runtime.CycleTask)
+			Runtime.CycleTask = nil
+			Runtime.CycleTrainActive = false
+			Runtime.CycleHuntActive = false
+			setStatusField("Cycle", "")
+		elseif Runtime.CycleTask == nil then
+			startAutoCycleLoop()
+		end
+		stopAutoTrainSession(true)
+		if Runtime.HuntTask == nil then
+			startAutoHuntLoop()
+		end
+		return
+	end
+	if State.AutoCycle then
+		startAutoCycleLoop()
+		return
+	end
+	Runtime.CycleGen = Runtime.CycleGen + 1
+	cancelThread(Runtime.CycleTask)
+	Runtime.CycleTask = nil
+	Runtime.CycleTrainActive = false
+	Runtime.CycleHuntActive = false
+	setStatusField("Cycle", "")
+	if State.AutoTrain then
+		startAutoTrainLoop(false)
+	elseif State.AutoHunt then
+		stopAutoTrainSession(true)
+		startAutoHuntLoop()
+	else
+		stopAutoTrainSession(true)
+		startAutoHuntLoop()
+	end
+end
+
+local function restoreScopeAreaChoice(prev)
+	if typeof(prev) ~= "string" or prev == "" then
+		return
+	end
+	State.ScopeArea = prev
+	setScopeAreaDropdownUi(prev)
+	if typeof(applyScopeArea) == "function" then
+		Runtime.LastScopeUseAt = 0
+		applyScopeArea(prev, false)
+	end
+end
+
+local function restoreAfterEvent()
+	local prev = Runtime.PrevScopeAreaBeforeEvent
+	Runtime.PrevScopeAreaBeforeEvent = ""
 	local wasIndexActive = Runtime.IndexActive
 	if State.AutoCompleteIndex and typeof(refreshIndexPlan) == "function" then
 		pcall(refreshIndexPlan, true)
 	end
 	if isIndexHuntOverrideActive() then
+		if prev ~= "" and Runtime.PrevScopeAreaBeforeIndex == "" then
+			Runtime.PrevScopeAreaBeforeIndex = prev
+		end
 		if wasIndexActive then
 			startAutoHuntLoop()
 		end
-	elseif State.AutoCycle then
-		startAutoCycleLoop()
-	elseif State.AutoTrain then
-		stopHuntAndTypeLoops()
-		startAutoTrainLoop(false)
-	else
-		startAutoHuntLoop()
+		return
 	end
+	if prev ~= "" then
+		restoreScopeAreaChoice(prev)
+	end
+	reconcileActiveMode()
 end
 
 updateQuestStatusLabel = function()
@@ -3740,12 +3812,13 @@ syncEventHuntState = function()
 			Runtime.ActiveEventName = evName
 			if not Runtime.EventHuntActive then
 				Runtime.EventHuntActive = true
-				Runtime.PrevScopeAreaBeforeEvent = State.ScopeArea
+				local restoreTarget = Runtime.PrevScopeAreaBeforeIndex ~= "" and Runtime.PrevScopeAreaBeforeIndex or State.ScopeArea
+				Runtime.PrevScopeAreaBeforeEvent = restoreTarget
 				State.ScopeArea = "Max (Auto)"
 				setScopeAreaDropdownUi("Max (Auto)")
 				if typeof(applyScopeArea) == "function" then
 					Runtime.LastScopeUseAt = 0
-					applyScopeArea("Max (Auto)")
+					applyScopeArea("Max (Auto)", false)
 				end
 				stopAutoTrainSession(true)
 				startAutoHuntLoop()
@@ -3760,6 +3833,36 @@ syncEventHuntState = function()
 	if not ok then
 		logRemoteError("syncEventHuntState", err)
 	end
+end
+
+local function safePetScore(pet)
+	if typeof(pet) ~= "table" then
+		return 0
+	end
+	local c = tonumber(pet.Cash)
+	if isFiniteNumber(c) then
+		return c
+	end
+	local s = tonumber(pet.Sell)
+	if isFiniteNumber(s) then
+		return s
+	end
+	return 0
+end
+
+local function safeSortPets(list, petsMod)
+	if typeof(list) ~= "table" or #list <= 1 then
+		return
+	end
+	if petsMod ~= nil and typeof(petsMod.byRank) == "function" then
+		local sortOk = pcall(table.sort, list, petsMod.byRank)
+		if sortOk then
+			return
+		end
+	end
+	pcall(table.sort, list, function(a, b)
+		return safePetScore(a) > safePetScore(b)
+	end)
 end
 
 local function refreshPetStatus()
@@ -3798,31 +3901,34 @@ local function bindPetListeners()
 			if State.AutoEquipBest then
 				local now = os.clock()
 				if now - (Runtime.LastEquipAutoAt or 0) >= 2.5 then
-					local petsMod = loadSharedModule("Pets")
-					local cap = math.max(tonumber(Runtime.MaxEquipped) or 0, 1)
-					local list = {}
-					for _, p in ipairs(payload.Pets) do
-						if typeof(p) == "table" then
-							table.insert(list, p)
-						end
-					end
-					if #list > 0 then
-						if petsMod ~= nil and typeof(petsMod.byRank) == "function" then
-							pcall(table.sort, list, petsMod.byRank)
-						end
-						local needsEquip = false
-						for i = 1, math.min(cap, #list) do
-							if list[i].Equipped ~= true then
-								needsEquip = true
-								break
+					local okEquip, errEquip = pcall(function()
+						local petsMod = loadSharedModule("Pets")
+						local cap = math.max(tonumber(Runtime.MaxEquipped) or 0, 1)
+						local list = {}
+						for _, p in ipairs(payload.Pets) do
+							if typeof(p) == "table" then
+								table.insert(list, p)
 							end
 						end
-						if needsEquip then
-							Runtime.LastEquipAutoAt = now
-							task.spawn(function()
-								fireRemoteSafe("EggAction", "EquipBest")
-							end)
+						if #list > 0 then
+							safeSortPets(list, petsMod)
+							local needsEquip = false
+							for i = 1, math.min(cap, #list) do
+								if list[i].Equipped ~= true then
+									needsEquip = true
+									break
+								end
+							end
+							if needsEquip then
+								Runtime.LastEquipAutoAt = now
+								task.spawn(function()
+									fireRemoteSafe("EggAction", "EquipBest")
+								end)
+							end
 						end
+					end)
+					if not okEquip then
+						logRemoteError("AutoEquipBest.EggState", errEquip)
 					end
 				end
 			end
@@ -4067,7 +4173,7 @@ applyScopeArea = function(choice, silent)
 		return false
 	end
 	local now = os.clock()
-	if now - Runtime.LastScopeUseAt < 0.12 then
+	if silent == true and now - Runtime.LastScopeUseAt < 0.12 then
 		return true
 	end
 	local areaIndex = parseScopeAreaIndex(choice)
@@ -4373,13 +4479,16 @@ refreshIndexPlan = function(applyArea)
 		Runtime.IndexCompleteNotified = false
 		if applyArea and State.AutoCompleteIndex and not isEventHuntOverrideActive() then
 			local wasActive = Runtime.IndexActive
+			if not wasActive and Runtime.PrevScopeAreaBeforeIndex == "" then
+				Runtime.PrevScopeAreaBeforeIndex = State.ScopeArea
+			end
 			Runtime.IndexActive = true
 			local targetChoice = tostring(nextAreaIdx) .. ". " .. nextAreaName
 			if areaChanged or not wasActive or State.ScopeArea ~= targetChoice then
 				State.ScopeArea = targetChoice
 				setScopeAreaDropdownUi(targetChoice)
 				Runtime.LastScopeUseAt = 0
-				applyScopeArea(targetChoice)
+				applyScopeArea(targetChoice, false)
 			end
 			if not wasActive then
 				stopAutoTrainSession(true)
@@ -4402,14 +4511,12 @@ refreshIndexPlan = function(applyArea)
 			Runtime.IndexCompleteNotified = true
 			notifyUser("Index Complete", string.format("%d/%d unlocked in reachable areas", totalUnlocked, totalAnimals), 5)
 		end
-		if State.AutoCycle then
-			startAutoCycleLoop()
-		elseif State.AutoTrain and not isEventHuntOverrideActive() then
-			stopHuntAndTypeLoops()
-			startAutoTrainLoop(false)
-		else
-			startAutoHuntLoop()
+		local prevScope = Runtime.PrevScopeAreaBeforeIndex
+		Runtime.PrevScopeAreaBeforeIndex = ""
+		if prevScope ~= "" and not isEventHuntOverrideActive() then
+			restoreScopeAreaChoice(prevScope)
 		end
+		reconcileActiveMode()
 	end
 	if totalAnimals > 0 and totalUnlocked >= totalAnimals then
 		setIndexStatus(string.format("%d/%d | Complete!", totalUnlocked, totalAnimals))
@@ -4429,7 +4536,9 @@ local function startAutoIndexLoop()
 	end
 	if not State.AutoCompleteIndex then
 		local wasActive = Runtime.IndexActive
+		local prevScope = Runtime.PrevScopeAreaBeforeIndex
 		Runtime.IndexActive = false
+		Runtime.PrevScopeAreaBeforeIndex = ""
 		Runtime.IndexAreaIdx = 0
 		Runtime.IndexAreaName = ""
 		Runtime.IndexAreaLeft = 0
@@ -4439,14 +4548,10 @@ local function startAutoIndexLoop()
 		Runtime.IndexMissingPreview = ""
 		refreshIndexPlan(false)
 		if wasActive then
-			if State.AutoCycle then
-				startAutoCycleLoop()
-			elseif State.AutoTrain and not isEventHuntOverrideActive() then
-				stopHuntAndTypeLoops()
-				startAutoTrainLoop(false)
-			else
-				startAutoHuntLoop()
+			if prevScope ~= "" and not isEventHuntOverrideActive() then
+				restoreScopeAreaChoice(prevScope)
 			end
+			reconcileActiveMode()
 		end
 		return
 	end
@@ -4665,7 +4770,7 @@ syncLiveGameData = function(showToast)
 	Runtime.SyncInProgress = true
 	local ok, err = pcall(function()
 		table.clear(Runtime.AnimalMetaCache)
-		table.clear(Runtime.TierLabelCache)
+		Runtime.TierLookupMap = nil
 		Runtime.CreaturesStageCache = nil
 		Runtime.CreaturesStageNames = nil
 		rebuildStageZBoundsCache()
@@ -4728,26 +4833,44 @@ syncLiveGameData = function(showToast)
 end
 
 hotReloadScript = function()
-	if Runtime.Unloaded then
+	if Runtime.Unloaded or Runtime.ReloadInProgress then
 		return
 	end
+	if typeof(loadstring) ~= "function" then
+		notifyUser("Hot Reload Failed", "loadstring unavailable", 4)
+		return
+	end
+	Runtime.ReloadInProgress = true
 	notifyUser("Hot Reload", "Fetching latest v" .. SCRIPT_VERSION .. "+ from GitHub...", 3)
 	task.spawn(function()
 		restoreExecIdentity()
 		local okFetch, src = pcall(function()
 			return game:HttpGet(REMOTE_SOURCE_URL .. "?t=" .. tostring(math.floor(os.time())))
 		end)
+		if Runtime.Unloaded then
+			Runtime.ReloadInProgress = false
+			return
+		end
 		if not okFetch or typeof(src) ~= "string" or #src < 500 then
+			Runtime.ReloadInProgress = false
 			notifyUser("Hot Reload Failed", "Could not download latest script", 4)
 			return
 		end
-		local fn, compileErr = loadstring(src)
-		if typeof(fn) ~= "function" then
-			notifyUser("Hot Reload Failed", "Compile error: " .. string.sub(tostring(compileErr), 1, 60), 4)
+		local okCompile, fn, compileErr = pcall(loadstring, src)
+		if not okCompile or typeof(fn) ~= "function" then
+			Runtime.ReloadInProgress = false
+			notifyUser("Hot Reload Failed", "Compile error: " .. string.sub(tostring(compileErr or fn), 1, 60), 4)
+			return
+		end
+		if Runtime.Unloaded then
+			Runtime.ReloadInProgress = false
 			return
 		end
 		-- The newly loaded script automatically runs Env.HuntHubCleanup() on boot.
 		local okRun, runErr = pcall(fn)
+		if not Runtime.Unloaded then
+			Runtime.ReloadInProgress = false
+		end
 		if not okRun then
 			warn("HuntHub hot-reload execution failed: " .. tostring(runErr))
 		end
@@ -4873,18 +4996,7 @@ local function trySmartSellPets(myGen)
 	if #ranked == 0 then
 		return
 	end
-	if petsMod ~= nil and typeof(petsMod.byRank) == "function" then
-		local sortOk = pcall(table.sort, ranked, petsMod.byRank)
-		if not sortOk then
-			table.sort(ranked, function(a, b)
-				return (tonumber(a.Cash) or tonumber(a.Sell) or 0) > (tonumber(b.Cash) or tonumber(b.Sell) or 0)
-			end)
-		end
-	else
-		table.sort(ranked, function(a, b)
-			return (tonumber(a.Cash) or tonumber(a.Sell) or 0) > (tonumber(b.Cash) or tonumber(b.Sell) or 0)
-		end)
-	end
+	safeSortPets(ranked, petsMod)
 	local eggsCap = 0
 	if eggs ~= nil and typeof(eggs.maxEquipped) == "function" then
 		local okCap, cVal = pcall(eggs.maxEquipped, LocalPlayer)
@@ -4933,6 +5045,13 @@ local function trySmartSellPets(myGen)
 	end
 end
 
+local function runExtraStep(name, fn, ...)
+	local ok, err = pcall(fn, ...)
+	if not ok then
+		logRemoteError("Extras." .. tostring(name), err)
+	end
+end
+
 local function startExtrasLoop()
 	Runtime.ExtraGen = Runtime.ExtraGen + 1
 	local myGen = Runtime.ExtraGen
@@ -4945,31 +5064,31 @@ local function startExtrasLoop()
 		return
 	end
 	Runtime.ExtraTask = task.spawn(function()
-		bindExtraListeners()
+		runExtraStep("bindExtraListeners", bindExtraListeners)
 		if State.AutoOfflineClaim then
-			tryAskOfflineEarnings()
+			runExtraStep("tryAskOfflineEarnings", tryAskOfflineEarnings)
 		end
 		if State.AutoFreeChest then
-			tryClaimFreeChest()
+			runExtraStep("tryClaimFreeChest", tryClaimFreeChest)
 		end
 		if State.AutoSellPets then
-			requestPetSync()
+			runExtraStep("requestPetSync", requestPetSync)
 		end
 		while not Runtime.Unloaded and myGen == Runtime.ExtraGen do
 			if State.AutoPenUpgrade then
-				tryUpgradePen()
+				runExtraStep("tryUpgradePen", tryUpgradePen)
 			end
 			if State.AutoDeskUpgrade then
-				tryUpgradeDesk()
+				runExtraStep("tryUpgradeDesk", tryUpgradeDesk)
 			end
 			if State.AutoKeyboard then
-				tryUpgradeKeyboard()
+				runExtraStep("tryUpgradeKeyboard", tryUpgradeKeyboard)
 			end
 			if State.AutoSellPets then
-				trySmartSellPets(myGen)
+				runExtraStep("trySmartSellPets", trySmartSellPets, myGen)
 			end
 			if State.AutoFreeChest and LocalPlayer:GetAttribute("FreeChestClaimed") ~= true then
-				tryClaimFreeChest()
+				runExtraStep("tryClaimFreeChest", tryClaimFreeChest)
 			end
 			task.wait(2.5)
 		end
@@ -5076,6 +5195,7 @@ local function resetAllDefaults()
 	Runtime.EventHuntActive = false
 	Runtime.ActiveEventName = ""
 	Runtime.PrevScopeAreaBeforeEvent = ""
+	Runtime.PrevScopeAreaBeforeIndex = ""
 	Runtime.LastEventCheckAt = 0
 	Runtime.LastMutationText = ""
 	Runtime.IndexActive = false
@@ -5145,12 +5265,10 @@ local function resetAllDefaults()
 	if prevLucky ~= Defaults.LuckySwitch then
 		syncLuckySwitchRemote(Defaults.LuckySwitch)
 	end
-	applyScopeArea(Defaults.ScopeArea)
+	applyScopeArea(Defaults.ScopeArea, false)
 	setAntiAfk(Defaults.AntiAfk)
 	startAutoIndexLoop()
-	startAutoCycleLoop()
-	stopAutoTrainSession(false)
-	startAutoHuntLoop()
+	reconcileActiveMode()
 	startEquipBestLoop()
 	startExtrasLoop()
 	syncEventHuntState()
@@ -5199,6 +5317,14 @@ local function cleanup()
 		return
 	end
 	Runtime.Unloaded = true
+	Runtime.ReloadInProgress = false
+	for co, wakeClean in pairs(Runtime.WakeCleanups) do
+		Runtime.WakeCleanups[co] = nil
+		if typeof(wakeClean) == "function" then
+			pcall(wakeClean)
+		end
+	end
+	table.clear(Runtime.WakeCleanups)
 	if Runtime.HuntWakeSignal ~= nil then
 		pcall(function()
 			Runtime.HuntWakeSignal:Fire()
@@ -5231,6 +5357,7 @@ local function cleanup()
 	Runtime.EventHuntActive = false
 	Runtime.ActiveEventName = ""
 	Runtime.PrevScopeAreaBeforeEvent = ""
+	Runtime.PrevScopeAreaBeforeIndex = ""
 	Runtime.LastEventCheckAt = 0
 	Runtime.LastQuestStatus = ""
 	Runtime.LastSellAt = 0
@@ -5248,12 +5375,22 @@ local function cleanup()
 	Runtime.CreaturesStageCache = nil
 	Runtime.CreaturesStageNames = nil
 	Runtime.HerdViewCache = nil
-	Runtime.HerdViewConn = nil
+	if Runtime.HerdViewConn ~= nil then
+		pcall(function()
+			Runtime.HerdViewConn:Disconnect()
+		end)
+		Runtime.HerdViewConn = nil
+	end
 	Runtime.LensWatchInst = nil
+	for _, lConn in ipairs(Runtime.LensWatchConns) do
+		pcall(function()
+			lConn:Disconnect()
+		end)
+	end
 	table.clear(Runtime.LensWatchConns)
 	table.clear(Runtime.AnimalMetaCache)
 	table.clear(Runtime.StageZBoundsCache)
-	table.clear(Runtime.TierLabelCache)
+	Runtime.TierLookupMap = nil
 	Runtime.VirtualUser = nil
 	Runtime.VirtualInputManager = nil
 	table.clear(WallExcludeBuf)
@@ -5420,7 +5557,7 @@ Runtime.Elements.AutoCycle = HuntTab:CreateToggle({
 			if Runtime.Unloaded or myModeGen ~= Runtime.ModeGen then
 				return
 			end
-			startAutoCycleLoop()
+			reconcileActiveMode()
 		end)
 	end),
 })
@@ -5434,10 +5571,8 @@ Runtime.Elements.AutoTrain = HuntTab:CreateToggle({
 			return
 		end
 		State.AutoTrain = value == true
-		local wasCycle = false
 		if State.AutoTrain then
-			wasCycle = State.AutoCycle
-			if wasCycle then
+			if State.AutoCycle then
 				State.AutoCycle = false
 				setElementMuted(Runtime.Elements.AutoCycle, false)
 			end
@@ -5452,16 +5587,7 @@ Runtime.Elements.AutoTrain = HuntTab:CreateToggle({
 			if Runtime.Unloaded or myModeGen ~= Runtime.ModeGen then
 				return
 			end
-			if State.AutoTrain then
-				if wasCycle then
-					startAutoCycleLoop()
-				else
-					startAutoTrainLoop(false)
-				end
-			elseif not Runtime.CycleTrainActive then
-				stopAutoTrainSession(true)
-				startAutoHuntLoop()
-			end
+			reconcileActiveMode()
 		end)
 	end),
 })
@@ -5475,10 +5601,8 @@ Runtime.Elements.AutoHunt = HuntTab:CreateToggle({
 			return
 		end
 		State.AutoHunt = value == true
-		local wasCycle = false
 		if State.AutoHunt then
-			wasCycle = State.AutoCycle
-			if wasCycle then
+			if State.AutoCycle then
 				State.AutoCycle = false
 				setElementMuted(Runtime.Elements.AutoCycle, false)
 			end
@@ -5493,16 +5617,7 @@ Runtime.Elements.AutoHunt = HuntTab:CreateToggle({
 			if Runtime.Unloaded or myModeGen ~= Runtime.ModeGen then
 				return
 			end
-			if State.AutoHunt then
-				if wasCycle then
-					startAutoCycleLoop()
-				else
-					stopAutoTrainSession(true)
-					startAutoHuntLoop()
-				end
-			else
-				startAutoHuntLoop()
-			end
+			reconcileActiveMode()
 		end)
 	end),
 })
@@ -5683,8 +5798,11 @@ Runtime.Elements.ScopeArea = PetsTab:CreateDropdown({
 		if Runtime.EventHuntActive then
 			Runtime.PrevScopeAreaBeforeEvent = ""
 		end
+		if Runtime.IndexActive then
+			Runtime.PrevScopeAreaBeforeIndex = ""
+		end
 		task.spawn(function()
-			local applied = applyScopeArea(selected)
+			local applied = applyScopeArea(selected, false)
 			if not applied and not Runtime.Unloaded and State.ScopeArea == selected then
 				State.ScopeArea = prevScope
 				setScopeAreaDropdownUi(prevScope)
@@ -5971,7 +6089,7 @@ for _, attrName in ipairs({ "UnlockedAnimals", "ScopePoints" }) do
 							updateScopeInfoLabel()
 						end
 						local selIdx = parseScopeAreaIndex(State.ScopeArea)
-						if selIdx > 0 and (curStage == 0 or selIdx < curStage) and not isEventHuntOverrideActive() and not isIndexHuntOverrideActive() then
+						if selIdx > 0 and (curStage == 0 or selIdx < curStage) and not isEventHuntOverrideActive() then
 							if Runtime.LastScopeApplyPts <= 0 or math.abs(pts - Runtime.LastScopeApplyPts) >= math.max(1, Runtime.LastScopeApplyPts * 0.08) then
 								applyScopeArea(State.ScopeArea, true)
 							end
