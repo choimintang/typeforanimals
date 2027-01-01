@@ -97,9 +97,26 @@ local StaticMutationChoices = {
 }
 
 local MutationChoices = {}
+local MutationRankMap = {
+	None = 0,
+	Silver = 1.5,
+	Gold = 3,
+	Ruby = 5,
+	Rainbow = 10,
+	Frost = 15,
+}
 for _, mutName in ipairs(StaticMutationChoices) do
 	table.insert(MutationChoices, mutName)
 end
+
+local TargetPriorityChoices = {
+	"Best Cash (Game Value)",
+	"Best Odds (Rarest)",
+	"Rarity > Size > Mutation",
+	"Rarity > Mutation > Size",
+	"Mutation > Rarity > Size",
+	"Size > Rarity > Mutation",
+}
 
 local StaticScopeAreas = {
 	{ 0, "Farm" },
@@ -140,6 +157,7 @@ local Defaults = {
 	MinRarity = "Any",
 	MinSize = "Any",
 	SelectedMutations = {},
+	TargetPriority = "Best Cash (Game Value)",
 	AutoCompleteIndex = false,
 	AutoEquipBest = false,
 	AutoSellPets = false,
@@ -163,6 +181,7 @@ local State = {
 	MinRarity = Defaults.MinRarity,
 	MinSize = Defaults.MinSize,
 	SelectedMutations = {},
+	TargetPriority = Defaults.TargetPriority,
 	AutoCompleteIndex = Defaults.AutoCompleteIndex,
 	AutoEquipBest = Defaults.AutoEquipBest,
 	AutoSellPets = Defaults.AutoSellPets,
@@ -233,6 +252,7 @@ local Runtime = {
 	LastCutsceneSkipAt = 0,
 	LastScopeUseAt = 0,
 	LastScopeStage = 0,
+	LastScopeApplyPts = 0,
 	SharedCache = {},
 	SharedFailAt = {},
 	ClientCache = {},
@@ -252,7 +272,6 @@ local Runtime = {
 	BoostClickCount = 0,
 	TypeStuckSince = 0,
 	TypeAttemptSeq = 0,
-	TypeAutoSubmitObserved = false,
 	TypePreferCaptureFocus = false,
 	NextShotAt = 0,
 	InputOwner = "none",
@@ -279,6 +298,7 @@ local Runtime = {
 	LastRenderedStatus = "",
 	LastPetStatus = "",
 	LastResetStatus = "",
+	LastScopeInfoText = "",
 	EquipNextIn = 0,
 	LastPenUpgradeAt = 0,
 	LastDeskUpgradeAt = 0,
@@ -807,6 +827,98 @@ local function meetsSelectedMutations(mutVal)
 		return State.SelectedMutations["None"] == true
 	end
 	return State.SelectedMutations[mutVal] == true
+end
+
+local function getMutationRank(petsMod, mutVal)
+	if typeof(mutVal) ~= "string" or mutVal == "" or mutVal == "None" then
+		return 0
+	end
+	if petsMod ~= nil and typeof(petsMod.multiplier) == "function" then
+		local okMult, m = pcall(petsMod.multiplier, mutVal)
+		if okMult and isFiniteNumber(m) and m > 1 then
+			return m
+		end
+	end
+	local mapped = MutationRankMap[mutVal]
+	if isFiniteNumber(mapped) then
+		return mapped
+	end
+	return 1.1
+end
+
+local function parseScopeAreaIndex(choice)
+	if typeof(choice) ~= "string" or choice == "" or choice == "Max (Auto)" then
+		return 0
+	end
+	local mapped = Runtime.ScopeAreaMap[choice]
+	if isFiniteNumber(mapped) then
+		return math.floor(mapped)
+	end
+	local lead = tonumber(string.match(choice, "^(%d+)%."))
+	if lead ~= nil then
+		return math.floor(lead)
+	end
+	return 0
+end
+
+local function getSelectedScopeAreaIndex()
+	if isEventHuntOverrideActive() or isIndexHuntOverrideActive() then
+		return 0
+	end
+	return parseScopeAreaIndex(State.ScopeArea)
+end
+
+local function isTargetInSelectedArea(child, hitPos, scopeReach, eggs, selectedAreaIdx)
+	if selectedAreaIdx == nil or selectedAreaIdx <= 0 then
+		return true
+	end
+	if scopeReach ~= nil and typeof(scopeReach.stageAt) == "function" and hitPos ~= nil then
+		local okPos, _, posStage = pcall(scopeReach.stageAt, hitPos.Z)
+		if okPos and isFiniteNumber(posStage) and posStage >= 1 then
+			return math.floor(posStage) == selectedAreaIdx
+		end
+	end
+	if eggs ~= nil and typeof(eggs.stageOf) == "function" then
+		local okStage, animalStage = pcall(eggs.stageOf, child.Name)
+		if okStage and isFiniteNumber(animalStage) and animalStage >= 1 then
+			return math.floor(animalStage) == selectedAreaIdx
+		end
+	end
+	return true
+end
+
+local function compareTuple(a1, b1, a2, b2, a3, b3, a4, b4, a5, b5, distA, distB)
+	if a1 ~= b1 then
+		return a1 > b1
+	end
+	if a2 ~= b2 then
+		return a2 > b2
+	end
+	if a3 ~= b3 then
+		return a3 > b3
+	end
+	if a4 ~= b4 then
+		return a4 > b4
+	end
+	if a5 ~= b5 then
+		return a5 > b5
+	end
+	return distA < distB
+end
+
+local function isBetterHuntTarget(priority, cash, odds, rank, mutRank, numSize, dist, bestCash, bestOdds, bestRank, bestMutRank, bestSize, bestDist)
+	if priority == "Best Odds (Rarest)" then
+		return compareTuple(odds, bestOdds, cash, bestCash, rank, bestRank, numSize, bestSize, mutRank, bestMutRank, dist, bestDist)
+	elseif priority == "Rarity > Size > Mutation" then
+		return compareTuple(rank, bestRank, numSize, bestSize, mutRank, bestMutRank, cash, bestCash, odds, bestOdds, dist, bestDist)
+	elseif priority == "Rarity > Mutation > Size" then
+		return compareTuple(rank, bestRank, mutRank, bestMutRank, numSize, bestSize, cash, bestCash, odds, bestOdds, dist, bestDist)
+	elseif priority == "Mutation > Rarity > Size" then
+		return compareTuple(mutRank, bestMutRank, rank, bestRank, numSize, bestSize, cash, bestCash, odds, bestOdds, dist, bestDist)
+	elseif priority == "Size > Rarity > Mutation" then
+		return compareTuple(numSize, bestSize, rank, bestRank, mutRank, bestMutRank, cash, bestCash, odds, bestOdds, dist, bestDist)
+	end
+	return compareTuple(cash, bestCash, odds, bestOdds, rank, bestRank, numSize, bestSize, mutRank, bestMutRank, dist, bestDist)
 end
 
 local function isShotCutscenePlaying()
@@ -1950,6 +2062,8 @@ local function findBestTarget()
 	local eggs = loadSharedModule("Eggs")
 	local scopeReach = loadSharedModule("ScopeReach")
 	local herd = loadSharedModule("Herd")
+	local petsMod = loadSharedModule("Pets")
+	local luck = State.MinSize ~= "Any" and loadSharedModule("Luck") or nil
 	if eggs == nil or typeof(eggs.isAnimal) ~= "function" then
 		return nil, nil, nil, "Eggs missing"
 	end
@@ -1959,13 +2073,19 @@ local function findBestTarget()
 	if scopeReach == nil or typeof(scopeReach.canShoot) ~= "function" then
 		return nil, nil, nil, "ScopeReach missing"
 	end
+	local selectedAreaIdx = getSelectedScopeAreaIndex()
+	local priority = State.TargetPriority or Defaults.TargetPriority
+	local indexOverride = isIndexHuntOverrideActive()
 	local _, _, hrp = getCharacterParts()
 	local origin = hrp ~= nil and hrp.Position or nil
 	local bestModel = nil
 	local bestId = nil
 	local bestPos = nil
+	local bestCash = -1
 	local bestOdds = -1
 	local bestRank = -1
+	local bestMutRank = -1
+	local bestSize = -1
 	local bestDist = math.huge
 	for _, child in ipairs(herdView:GetChildren()) do
 		if not child:IsA("Model") then
@@ -1990,10 +2110,10 @@ local function findBestTarget()
 				end
 			end
 		end
-		if not isIndexHuntOverrideActive() and not meetsMinRarity(eggs, tier) then
+		if not indexOverride and not meetsMinRarity(eggs, tier) then
 			continue
 		end
-		if isIndexHuntOverrideActive() and not Runtime.IndexUnindexed[child.Name] then
+		if indexOverride and not Runtime.IndexUnindexed[child.Name] then
 			continue
 		end
 		local hitbox = child:FindFirstChild("Hitbox")
@@ -2016,42 +2136,60 @@ local function findBestTarget()
 		if not shootOk or canShoot ~= true then
 			continue
 		end
+		if selectedAreaIdx > 0 and not isTargetInSelectedArea(child, hitPos, scopeReach, eggs, selectedAreaIdx) then
+			continue
+		end
 		local sizeVal = child:GetAttribute("Size") or child:GetAttribute("Scale") or 1
+		local numSize = isFiniteNumber(sizeVal) and sizeVal or 1
 		local mutVal = child:GetAttribute("Mutation")
-		if not isIndexHuntOverrideActive() then
-			local luck = State.MinSize ~= "Any" and loadSharedModule("Luck") or nil
-			if not meetsMinSize(luck, sizeVal) or not meetsSelectedMutations(mutVal) then
+		local cleanMut = (typeof(mutVal) == "string" and mutVal ~= "" and mutVal ~= "None") and mutVal or nil
+		if not indexOverride then
+			if not meetsMinSize(luck, numSize) or not meetsSelectedMutations(mutVal) then
 				continue
 			end
 		end
+		local mutRank = getMutationRank(petsMod, cleanMut)
 		local odds = 1
 		if herd ~= nil and typeof(herd.catchOdds) == "function" then
-			local okOdds, o = pcall(herd.catchOdds, child.Name, sizeVal, mutVal)
+			local okOdds, o = pcall(herd.catchOdds, child.Name, numSize, cleanMut)
 			if okOdds and isFiniteNumber(o) then
 				odds = o
+			end
+		end
+		local cash = 0
+		if petsMod ~= nil and typeof(petsMod.cash) == "function" then
+			local okCash, c = pcall(petsMod.cash, {
+				animal = child.Name,
+				scale = numSize,
+				mutation = cleanMut,
+			})
+			if okCash and isFiniteNumber(c) then
+				cash = c
 			end
 		end
 		local dist = origin ~= nil and xzDistance(origin, hitPos) or math.abs(hitPos.Z)
 		local better = false
 		if bestModel == nil then
 			better = true
-		elseif odds > bestOdds then
-			better = true
-		elseif odds == bestOdds and rank > bestRank then
-			better = true
-		elseif odds == bestOdds and rank == bestRank and dist < bestDist then
-			better = true
+		else
+			better = isBetterHuntTarget(priority, cash, odds, rank, mutRank, numSize, dist, bestCash, bestOdds, bestRank, bestMutRank, bestSize, bestDist)
 		end
 		if better then
 			bestModel = child
 			bestId = herdId
 			bestPos = hitPos
+			bestCash = cash
 			bestOdds = odds
 			bestRank = rank
+			bestMutRank = mutRank
+			bestSize = numSize
 			bestDist = dist
 		end
 	end
 	if bestModel == nil then
+		if selectedAreaIdx > 0 then
+			return nil, nil, nil, "No target in Area " .. tostring(selectedAreaIdx)
+		end
 		return nil, nil, nil, "No target in reach"
 	end
 	return bestModel, bestId, bestPos, nil
@@ -2109,9 +2247,12 @@ local function fireAtTarget()
 	end
 	local targetModel, herdId, hitPos, reason = findBestTarget()
 	if targetModel == nil or herdId == nil or hitPos == nil then
-		setStatusField("Hunt", string.format("Hunting | %s | Caught: %d", rarityTag(), Runtime.CaughtCount))
 		if reason == "HerdView missing" or reason == "Eggs missing" or reason == "Eggs.TierRank missing" then
 			setStatusField("Hunt", "Hunting | " .. tostring(reason))
+		elseif typeof(reason) == "string" and string.sub(reason, 1, 17) == "No target in Area" then
+			setStatusField("Hunt", string.format("Hunting | %s | Caught: %d", reason, Runtime.CaughtCount))
+		else
+			setStatusField("Hunt", string.format("Hunting | %s | Caught: %d", rarityTag(), Runtime.CaughtCount))
 		end
 		return 0.25
 	end
@@ -2355,7 +2496,7 @@ local function findBestLensWord(lens)
 	return bestWord, bestTier, nil, bestLabel
 end
 
-local function hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, ignoreBoxEmpty)
+local function hasTypeStartedEnter(attempt, gui, lens)
 	if attempt.status ~= "pending" or Runtime.CaughtCount > attempt.caughtBefore then
 		return true, attempt.status ~= "pending" and attempt.status or "accepted"
 	end
@@ -2371,17 +2512,6 @@ local function hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, ignoreB
 	end
 	if isShotCutscenePlaying() then
 		return true, "cutscene"
-	end
-	if not ignoreBoxEmpty then
-		local okText, curText = pcall(function()
-			return box.Parent ~= nil and box.Text or ""
-		end)
-		if okText and typeof(curText) == "string" and (curText == "" or curText ~= cleanWord) then
-			return true, "box_cleared"
-		end
-	end
-	if not isWordStillOnLens(lens, attempt.word, attempt.label) then
-		return true, "word_gone"
 	end
 	return false, nil
 end
@@ -2404,173 +2534,182 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 	if not okCur or typeof(curText) ~= "string" then
 		curText = ""
 	end
-	if curText == cleanWord and (autoEnter or Runtime.TypeAutoSubmitObserved) then
+	-- TypeHunt.onText only calls focusTyped/AutoEnter when #newText > #typed,
+	-- so always clear any stale box text before writing cleanWord.
+	if curText ~= "" then
 		pcall(function()
 			box.Text = ""
 		end)
-		task.wait(0.03)
-		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
-			return false, "cancelled"
-		end
-		local alreadyConsumed, whyConsumed = hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, true)
-		if alreadyConsumed then
-			return false, whyConsumed == "closed" and "closed" or "busy"
-		end
-		curText = ""
-	end
-	if curText ~= cleanWord then
-		local setOk = pcall(function()
-			box.Text = cleanWord
-		end)
-		if not setOk then
-			return false, "set failed"
-		end
-		attempt.submittedAt = os.clock()
-		Runtime.LastInputAt = attempt.submittedAt
-	end
-	if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
-		return false, "cancelled"
-	end
-	if autoEnter then
-		return true, "autoenter"
-	end
-	local pollWindow = Runtime.TypeAutoSubmitObserved and 0.35 or 0.14
-	local pollDeadline = os.clock() + pollWindow
-	while true do
-		local consumed, why = hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, false)
-		if consumed then
-			if why == "accepted" or why == "enterClip" or why == "lens_hidden" or why == "cutscene" or why == "box_cleared" then
-				Runtime.TypeAutoSubmitObserved = true
-			end
-			return true, "autosubmit_" .. tostring(why)
-		end
-		if os.clock() >= pollDeadline then
-			break
-		end
 		task.wait(0.02)
 		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 			return false, "cancelled"
 		end
+		local enteredEarly, earlyWhy = hasTypeStartedEnter(attempt, gui, lens)
+		if enteredEarly then
+			return false, earlyWhy == "closed" and "closed" or "busy"
+		end
 	end
-	Runtime.TypeAutoSubmitObserved = false
+	local setOk = pcall(function()
+		box.Text = cleanWord
+	end)
+	if not setOk then
+		return false, "set failed"
+	end
+	attempt.submittedAt = os.clock()
+	Runtime.LastInputAt = attempt.submittedAt
+	if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+		return false, "cancelled"
+	end
+	-- TypeHunt.onText runs synchronously on Text change.
+	-- If AutoEnter == true and word matched, startEnter already set rootPart.Anchored = true.
+	if autoEnter then
+		task.wait(0.03)
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+			return false, "cancelled"
+		end
+		local entered, enterWhy = hasTypeStartedEnter(attempt, gui, lens)
+		if entered then
+			return true, "autoenter_" .. tostring(enterWhy)
+		end
+		local okPost, postTxt = pcall(function()
+			return box.Text
+		end)
+		if okPost and postTxt == "" then
+			return false, "no_target"
+		end
+		return false, "autoenter_miss"
+	end
+	-- AutoEnter is off: check whether onText accepted the word (or nudged/cleared it to "").
+	local enteredNow = hasTypeStartedEnter(attempt, gui, lens)
+	if enteredNow then
+		return true, "already_entered"
+	end
+	local okAfterSet, afterSetText = pcall(function()
+		return box.Text
+	end)
+	if okAfterSet and afterSetText == "" then
+		return false, "no_target"
+	end
 	if not isWordStillOnLens(lens, attempt.word, attempt.label) then
 		return false, "word_gone"
 	end
+	local fired = false
+	local method = "no submit method"
 	if box.TextEditable then
 		if box:IsFocused() then
-			local ok = pcall(function()
+			fired = pcall(function()
 				box:ReleaseFocus(true)
 			end)
-			if ok then
-				attempt.submittedAt = os.clock()
-				Runtime.LastInputAt = attempt.submittedAt
-			end
-			return ok, ok and "releasefocus" or "releasefocus failed"
+			method = fired and "releasefocus" or "releasefocus failed"
+		elseif not Runtime.TypePreferCaptureFocus and typeof(firesignal) == "function" then
+			fired = pcall(firesignal, box.FocusLost, true)
+			method = fired and "firesignal" or "firesignal failed"
 		end
-		if not Runtime.TypePreferCaptureFocus and typeof(firesignal) == "function" then
-			local ok = pcall(firesignal, box.FocusLost, true)
-			if ok then
-				attempt.submittedAt = os.clock()
-				Runtime.LastInputAt = attempt.submittedAt
-				return true, "firesignal"
-			end
-		end
-		local okCap = pcall(function()
-			box:CaptureFocus()
-		end)
-		if okCap then
-			task.wait(0.02)
-			if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
-				return false, "cancelled"
-			end
-			local preConsumed, preWhy = hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, true)
-			if preConsumed then
-				return true, "capture_" .. tostring(preWhy)
-			end
-			local okPostT, postText = pcall(function()
-				return box.Text
+		if not fired then
+			local okCap = pcall(function()
+				box:CaptureFocus()
 			end)
-			if not okPostT or postText ~= cleanWord then
-				local resetOk = pcall(function()
-					box.Text = cleanWord
-				end)
-				if not resetOk then
-					return false, "set failed"
-				end
-				attempt.submittedAt = os.clock()
-				Runtime.LastInputAt = attempt.submittedAt
-				task.wait(0.05)
+			if okCap then
+				task.wait(0.02)
 				if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 					return false, "cancelled"
 				end
-				local postConsumed, postWhy = hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, false)
-				if postConsumed then
-					if postWhy == "accepted" or postWhy == "enterClip" or postWhy == "lens_hidden" or postWhy == "cutscene" or postWhy == "box_cleared" then
-						Runtime.TypeAutoSubmitObserved = true
-					end
-					return true, "capture_autosubmit_" .. tostring(postWhy)
+				if hasTypeStartedEnter(attempt, gui, lens) then
+					return true, "capture_entered"
 				end
+				local okT, curT = pcall(function()
+					return box.Text
+				end)
+				if not okT or curT ~= cleanWord then
+					local resetOk = pcall(function()
+						box.Text = cleanWord
+					end)
+					if not resetOk then
+						return false, "set failed"
+					end
+					task.wait(0.02)
+					if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+						return false, "cancelled"
+					end
+					if hasTypeStartedEnter(attempt, gui, lens) then
+						return true, "capture_entered"
+					end
+				end
+				fired = pcall(function()
+					box:ReleaseFocus(true)
+				end)
+				method = fired and "capture_release" or "capture_release failed"
+			else
+				method = "capture_release failed"
 			end
-			local relOk = pcall(function()
-				box:ReleaseFocus(true)
+		end
+	elseif typeof(firesignal) == "function" then
+		fired = pcall(firesignal, box.FocusLost, true)
+		method = fired and "firesignal" or "firesignal failed"
+	else
+		local vim = Runtime.VirtualInputManager
+		if vim == nil then
+			local vimOk, svc = pcall(function()
+				return game:GetService("VirtualInputManager")
 			end)
-			if relOk then
-				attempt.submittedAt = os.clock()
-				Runtime.LastInputAt = attempt.submittedAt
+			if vimOk and svc ~= nil then
+				Runtime.VirtualInputManager = svc
+				vim = svc
 			end
-			return relOk, relOk and "capture_release" or "capture_release failed"
 		end
-		return false, "capture_release failed"
-	end
-	if typeof(firesignal) == "function" then
-		local ok = pcall(firesignal, box.FocusLost, true)
-		if ok then
-			attempt.submittedAt = os.clock()
-			Runtime.LastInputAt = attempt.submittedAt
+		if vim ~= nil then
+			fired = pcall(function()
+				vim:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+				task.wait(0.02)
+				vim:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+			end)
+			method = fired and "return" or "return failed"
 		end
-		return ok, ok and "firesignal" or "firesignal failed"
 	end
-	local vim = Runtime.VirtualInputManager
-	if vim == nil then
-		local vimOk, svc = pcall(function()
-			return game:GetService("VirtualInputManager")
+	if not fired then
+		return false, method
+	end
+	attempt.submittedAt = os.clock()
+	Runtime.LastInputAt = attempt.submittedAt
+	-- Verify TypeHunt.startEnter actually triggered (rootPart.Anchored / lens hidden / server reply)
+	-- instead of TypeHunt.miss() (which keeps lens visible and clears box.Text after 0.22s).
+	local verifyDeadline = os.clock() + 0.28
+	while true do
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+			return false, "cancelled"
+		end
+		local entered = hasTypeStartedEnter(attempt, gui, lens)
+		if entered then
+			return true, method
+		end
+		local okT, curT = pcall(function()
+			return box.Text
 		end)
-		if vimOk and svc ~= nil then
-			Runtime.VirtualInputManager = svc
-			vim = svc
+		if okT and curT == "" then
+			return false, "miss"
 		end
-	end
-	if vim ~= nil then
-		local ok = pcall(function()
-			vim:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
-			task.wait(0.02)
-			vim:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
-		end)
-		if ok then
-			attempt.submittedAt = os.clock()
-			Runtime.LastInputAt = attempt.submittedAt
+		if os.clock() >= verifyDeadline then
+			break
 		end
-		return ok, ok and "return" or "return failed"
+		task.wait(0.02)
 	end
-	return false, "no submit method"
+	if method == "firesignal" then
+		Runtime.TypePreferCaptureFocus = true
+	end
+	return false, "enter_not_triggered"
 end
 
-local function waitForTypeServerAcceptance(myGen, attempt, gui, lens, box, cleanWord)
+local function waitForTypeServerAcceptance(myGen, attempt, gui, lens, box)
 	local waitStart = os.clock()
-	local baseTimeout = 1.6
-	local consumedTimeout = 3.2
-	local clipGrace = 0.35
-	local goneGrace = 0.35
-	local clipSeenAt = 0
-	local clipReason = nil
-	local wordGoneAt = 0
-	local boxCleared = false
+	-- TypeHunt.enterClip takes ~1.5-2.5s and TypeHunt holds up to 4s after enterClip for HerdKill/HerdRefused.
+	local maxWait = 6.5
+	local sawClip = false
+	local releasedAt = 0
+	local cutsceneAt = 0
+	local closedAt = 0
 	while true do
 		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 			return "cancelled", "cancelled"
-		end
-		if LocalPlayer:GetAttribute("AfkTraining") == true or not LocalPlayer:GetAttribute("TypingHunt") then
-			return "cancelled", "left_typehunt"
 		end
 		if isWorldEventActive() then
 			return "cancelled", "world_event"
@@ -2584,71 +2723,70 @@ local function waitForTypeServerAcceptance(myGen, attempt, gui, lens, box, clean
 			return "refused", attempt.reason or "HerdRefused"
 		end
 		local now = os.clock()
-		local _, _, curHrp = getCharacterParts()
-		local anchored = curHrp ~= nil and curHrp.Anchored
-		local guiClosed = gui.Parent == nil or not gui.Enabled
-		local lensHidden = lens.Parent == nil or not lens.Visible
-		local cutscene = isShotCutscenePlaying()
-		local okText, txt = pcall(function()
-			return box.Parent ~= nil and box.Text or ""
-		end)
-		if okText and typeof(txt) == "string" and (txt == "" or txt ~= cleanWord) then
-			boxCleared = true
-		end
-		local onLens = (not guiClosed and not lensHidden) and isWordStillOnLens(lens, attempt.word, attempt.label) or false
 		local curScopePts = tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0
-		if curScopePts > attempt.scopePointsBefore and (boxCleared or anchored or lensHidden or cutscene or not onLens) then
+		if curScopePts > attempt.scopePointsBefore then
 			attempt.status = "accepted"
 			attempt.serverConfirmed = true
 			attempt.reason = "ScopePoints"
 			return "accepted", "ScopePoints"
 		end
-		if guiClosed and not anchored and not cutscene and not boxCleared then
-			return "cancelled", "gui_closed"
+		local _, _, curHrp = getCharacterParts()
+		local anchored = curHrp ~= nil and curHrp.Anchored
+		local typingActive = LocalPlayer:GetAttribute("TypingHunt") == true
+		local guiClosed = gui.Parent == nil or not gui.Enabled or not typingActive
+		local lensHidden = lens.Parent == nil or not lens.Visible
+		local cutscene = isShotCutscenePlaying()
+		if anchored or lensHidden then
+			sawClip = true
 		end
-		if anchored or lensHidden or guiClosed or cutscene then
-			if clipSeenAt == 0 then
-				clipSeenAt = now
-				clipReason = anchored and "enterClip" or (cutscene and "cutscene" or (lensHidden and "lens_hidden" or "gui_closed"))
+		if cutscene then
+			task.spawn(trySkipCutscene)
+			if cutsceneAt == 0 then
+				cutsceneAt = now
 			end
-			if cutscene then
-				task.spawn(trySkipCutscene)
-			end
-			if now - clipSeenAt >= clipGrace then
+			if now - cutsceneAt >= 0.15 then
 				attempt.status = "accepted"
 				attempt.serverConfirmed = true
-				attempt.reason = clipReason or "enterClip"
-				return "accepted", attempt.reason
-			end
-		elseif clipSeenAt ~= 0 then
-			attempt.status = "accepted"
-			attempt.serverConfirmed = true
-			attempt.reason = clipReason or "enterClip"
-			return "accepted", attempt.reason
-		end
-		if not onLens and not guiClosed and not lensHidden then
-			if wordGoneAt == 0 then
-				wordGoneAt = now
-			end
-			if now - wordGoneAt >= goneGrace then
-				if boxCleared then
-					attempt.status = "accepted"
-					attempt.serverConfirmed = true
-					attempt.reason = "word_consumed"
-					return "accepted", "word_consumed"
-				end
-				attempt.status = "gone"
-				attempt.reason = "word_gone"
-				return "gone", "word_gone"
+				attempt.reason = "cutscene"
+				return "accepted", "cutscene"
 			end
 		else
-			wordGoneAt = 0
+			cutsceneAt = 0
 		end
-		local limit = boxCleared and consumedTimeout or baseTimeout
-		if now - waitStart >= limit then
+		if guiClosed then
+			if closedAt == 0 then
+				closedAt = now
+			end
+			if now - closedAt >= 0.2 then
+				return "cancelled", "left_typehunt"
+			end
+		else
+			closedAt = 0
+			-- If TypeHunt.release() ran (e.g. refused or 4s timeout), anchored is false, lens is visible, and box.Text == ""
+			if sawClip and not anchored and not lensHidden then
+				local okT, curT = pcall(function()
+					return box.Parent ~= nil and box.Text or ""
+				end)
+				if okT and curT == "" then
+					if releasedAt == 0 then
+						releasedAt = now
+					end
+					if now - releasedAt >= 0.15 then
+						attempt.status = "timeout"
+						attempt.reason = "released"
+						return "timeout", "released"
+					end
+				else
+					releasedAt = 0
+				end
+			else
+				releasedAt = 0
+			end
+		end
+		if now - waitStart >= maxWait then
 			attempt.status = "timeout"
-			attempt.reason = boxCleared and "server_timeout" or "unaccepted"
-			return "timeout", attempt.reason
+			attempt.reason = "server_timeout"
+			return "timeout", "server_timeout"
 		end
 		task.wait(0.025)
 	end
@@ -2791,15 +2929,28 @@ local function startAutoTypeLoop()
 								end
 								Runtime.LastSubmittedWord = ""
 								Runtime.LastSubmittedAt = 0
-								if submitMethod ~= "cancelled" and submitMethod ~= "busy" then
+								if box.Parent ~= nil then
+									local okT, curT = pcall(function()
+										return box.Text
+									end)
+									if okT and curT == cleanWord then
+										pcall(function()
+											box.Text = ""
+										end)
+									end
+								end
+								if submitMethod == "miss" or submitMethod == "no_target" or submitMethod == "autoenter_miss" then
+									Runtime.TypeSkipWords[word] = os.clock() + 1.2
+									task.wait(0.25)
+								elseif submitMethod ~= "cancelled" and submitMethod ~= "busy" then
 									Runtime.TypeSkipWords[word] = os.clock() + 1.5
 									task.wait(0.2)
 								else
 									task.wait(0.15)
 								end
 							else
-								setStatusField("Type", "Waiting accept: " .. word)
-								local verdict, verdictReason = waitForTypeServerAcceptance(myGen, attempt, gui, lens, box, cleanWord)
+								setStatusField("Type", "Waiting server: " .. word)
+								local verdict, verdictReason = waitForTypeServerAcceptance(myGen, attempt, gui, lens, box)
 								if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 									if Runtime.InFlight == attempt then
 										clearInFlight()
@@ -2823,52 +2974,13 @@ local function startAutoTypeLoop()
 									if verdictReason ~= "Wait" then
 										Runtime.TypeSkipWords[word] = os.clock() + 3.0
 									end
-									if box.Parent ~= nil then
-										local okT, curT = pcall(function()
-											return box.Text
-										end)
-										if okT and curT == cleanWord then
-											pcall(function()
-												box.Text = ""
-											end)
-										end
-									end
 									setStatusField("Type", "Typing | Refused: " .. tostring(verdictReason))
 									task.wait(0.15)
-								elseif verdict == "gone" then
-									Runtime.LastSubmittedWord = ""
-									Runtime.LastSubmittedAt = 0
-									Runtime.TypeSkipWords[word] = os.clock() + 1.0
-									if box.Parent ~= nil then
-										local okT, curT = pcall(function()
-											return box.Text
-										end)
-										if okT and curT == cleanWord then
-											pcall(function()
-												box.Text = ""
-											end)
-										end
-									end
-									setStatusField("Type", string.format("Typing | %s | Caught: %d", rarityTag(), Runtime.CaughtCount))
-									task.wait(0.08)
 								elseif verdict == "timeout" then
 									Runtime.LastSubmittedWord = ""
 									Runtime.LastSubmittedAt = 0
-									if submitMethod == "firesignal" and verdictReason == "unaccepted" then
-										Runtime.TypePreferCaptureFocus = true
-									end
-									Runtime.TypeSkipWords[word] = os.clock() + (verdictReason == "server_timeout" and 3.0 or 1.5)
-									if box.Parent ~= nil then
-										local okT, curT = pcall(function()
-											return box.Text
-										end)
-										if okT and curT == cleanWord then
-											pcall(function()
-												box.Text = ""
-											end)
-										end
-									end
-									setStatusField("Type", "Typing | " .. (verdictReason == "server_timeout" and "No server reply" or "Not accepted"))
+									Runtime.TypeSkipWords[word] = os.clock() + 2.5
+									setStatusField("Type", "Typing | Server timeout")
 									task.wait(0.2)
 								else
 									task.wait(0.1)
@@ -2902,6 +3014,10 @@ local function startAutoHuntLoop()
 	startAutoTypeLoop()
 	Runtime.HuntTask = task.spawn(function()
 		bindHuntListeners()
+		if not isEventHuntOverrideActive() and not isIndexHuntOverrideActive() and typeof(applyScopeArea) == "function" then
+			Runtime.LastScopeUseAt = 0
+			applyScopeArea(State.ScopeArea, true)
+		end
 		local function valid()
 			return not Runtime.Unloaded and myGen == Runtime.HuntGen and isHuntActive()
 		end
@@ -3334,6 +3450,43 @@ local function getStaticScopeAreaList()
 	return options
 end
 
+local function updateScopeInfoLabel()
+	if Runtime.Unloaded then
+		return
+	end
+	local scopeReach = loadSharedModule("ScopeReach")
+	local animalIndex = loadSharedModule("AnimalIndex")
+	local pts = math.max(tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0, 0)
+	local maxStage = 1
+	if scopeReach ~= nil and typeof(scopeReach.reached) == "function" then
+		local okR, rVal = pcall(scopeReach.reached, pts)
+		if okR and isFiniteNumber(rVal) and rVal >= 1 then
+			maxStage = math.floor(rVal)
+		end
+	end
+	local maxName = (StaticScopeAreas[maxStage] ~= nil and StaticScopeAreas[maxStage][2]) or ("Stage " .. tostring(maxStage))
+	if scopeReach ~= nil and typeof(scopeReach.stageName) == "function" then
+		local okN, nVal = pcall(scopeReach.stageName, maxStage)
+		if okN and typeof(nVal) == "string" and nVal ~= "" then
+			maxName = nVal
+		end
+	end
+	if animalIndex ~= nil and typeof(animalIndex.shownStage) == "function" then
+		local okF, fVal = pcall(animalIndex.shownStage, maxName)
+		if okF and typeof(fVal) == "string" and fVal ~= "" then
+			maxName = fVal
+		end
+	end
+	local selIdx = parseScopeAreaIndex(State.ScopeArea)
+	local text
+	if selIdx <= 0 then
+		text = string.format("Scope: Max (%d. %s) | Power: %s", maxStage, maxName, formatShortNumber(pts))
+	else
+		text = string.format("Scope: %s | Max: %d. %s (%s)", tostring(State.ScopeArea), maxStage, maxName, formatShortNumber(pts))
+	end
+	safeSetLabel(Runtime.Elements.ScopeInfoLabel, text, "LastScopeInfoText")
+end
+
 local function buildScopeAreaList()
 	local options = { "Max (Auto)" }
 	local indexMap = { ["Max (Auto)"] = 0 }
@@ -3355,15 +3508,29 @@ local function buildScopeAreaList()
 		local pts = math.max(tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0, 0)
 		local thresholds = (scopeReach ~= nil and typeof(scopeReach.StageRange) == "table") and scopeReach.StageRange or nil
 		for i = 1, math.min(count, lastOpen) do
+			local st = stagesFolder ~= nil and stagesFolder:FindFirstChild("Stage" .. tostring(i)) or nil
+			if stagesFolder ~= nil then
+				if st == nil or st:GetAttribute("Fogged") == true then
+					break
+				end
+				if scopeReach ~= nil and typeof(scopeReach.isOpen) == "function" then
+					local okStageOpen, isOpen = pcall(scopeReach.isOpen, st)
+					if okStageOpen and isOpen == false then
+						break
+					end
+				end
+			end
 			local fallback = StaticScopeAreas[i]
 			local rawName = (fallback ~= nil and fallback[2]) or ("Stage " .. tostring(i))
-			if stagesFolder ~= nil then
-				local st = stagesFolder:FindFirstChild("Stage" .. tostring(i))
-				if st ~= nil then
-					local attrName = st:GetAttribute("StageName")
-					if typeof(attrName) == "string" and attrName ~= "" then
-						rawName = attrName
-					end
+			if st ~= nil then
+				local attrName = st:GetAttribute("StageName")
+				if typeof(attrName) == "string" and attrName ~= "" then
+					rawName = attrName
+				end
+			elseif scopeReach ~= nil and typeof(scopeReach.stageName) == "function" then
+				local okN, nVal = pcall(scopeReach.stageName, i)
+				if okN and typeof(nVal) == "string" and nVal ~= "" then
+					rawName = nVal
 				end
 			end
 			if animalIndex ~= nil and typeof(animalIndex.shownStage) == "function" then
@@ -3388,10 +3555,49 @@ local function buildScopeAreaList()
 	end
 	Runtime.ScopeAreaOptions = options
 	Runtime.ScopeAreaMap = indexMap
+	updateScopeInfoLabel()
 	return options
 end
 
-applyScopeArea = function(choice)
+local function refreshScopeAreaDropdown()
+	if Runtime.Unloaded then
+		return
+	end
+	local prevIdx = parseScopeAreaIndex(State.ScopeArea)
+	local refreshed = buildScopeAreaList()
+	local scopeDrop = Runtime.Elements.ScopeArea
+	if scopeDrop ~= nil and typeof(scopeDrop.Refresh) == "function" and not Runtime.Unloaded then
+		withExecIdentity(function()
+			scopeDrop:Refresh(refreshed)
+		end)
+	end
+	-- Keep State.ScopeArea synced if a stage label transitioned from "(Locked)" to unlocked or got trimmed
+	if prevIdx > 0 then
+		local matchedLabel = nil
+		for _, opt in ipairs(refreshed) do
+			if Runtime.ScopeAreaMap[opt] == prevIdx then
+				matchedLabel = opt
+				break
+			end
+		end
+		if matchedLabel ~= nil then
+			if State.ScopeArea ~= matchedLabel then
+				State.ScopeArea = matchedLabel
+				setScopeAreaDropdownUi(matchedLabel)
+			end
+		else
+			State.ScopeArea = Defaults.ScopeArea
+			setScopeAreaDropdownUi(Defaults.ScopeArea)
+			if typeof(applyScopeArea) == "function" then
+				Runtime.LastScopeUseAt = 0
+				applyScopeArea(Defaults.ScopeArea, true)
+			end
+		end
+	end
+	updateScopeInfoLabel()
+end
+
+applyScopeArea = function(choice, silent)
 	if Runtime.Unloaded then
 		return false
 	end
@@ -3399,24 +3605,16 @@ applyScopeArea = function(choice)
 	if now - Runtime.LastScopeUseAt < 0.12 then
 		return true
 	end
-	local areaIndex = Runtime.ScopeAreaMap[choice]
-	if areaIndex == nil then
-		if typeof(choice) == "string" then
-			local lead = tonumber(string.match(choice, "^(%d+)%."))
-			if lead ~= nil then
-				areaIndex = math.floor(lead)
-			elseif choice == "Max (Auto)" then
-				areaIndex = 0
-			end
-		end
-	end
+	local areaIndex = parseScopeAreaIndex(choice)
+	local pts = math.max(tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0, 0)
 	if areaIndex == nil or areaIndex == 0 then
 		Runtime.LastScopeUseAt = now
+		Runtime.LastScopeApplyPts = pts
 		fireRemoteSafe("ScopeUse", 1)
+		updateScopeInfoLabel()
 		return true
 	end
 	local scopeReach = loadSharedModule("ScopeReach")
-	local pts = math.max(tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0, 0)
 	local thresholds = {}
 	if scopeReach ~= nil and typeof(scopeReach.StageRange) == "table" and #scopeReach.StageRange > 0 then
 		thresholds = scopeReach.StageRange
@@ -3434,7 +3632,9 @@ applyScopeArea = function(choice)
 	end
 	local needPts = isFiniteNumber(thresholds[areaIndex]) and thresholds[areaIndex] or math.huge
 	if areaIndex > lastOpen or pts < needPts then
-		notifyUser("Scope Area", "Area locked (need " .. formatShortNumber(needPts) .. " pts)", 3)
+		if not silent then
+			notifyUser("Scope Area", "Area locked (need " .. formatShortNumber(needPts) .. " pts)", 3)
+		end
 		return false
 	end
 	local maxArea = areaIndex
@@ -3456,18 +3656,29 @@ applyScopeArea = function(choice)
 	local frac = 1
 	if areaIndex < maxArea and pts > 0 then
 		local nextThresh = thresholds[areaIndex + 1]
-		if needPts <= 0 then
-			frac = 0
-		elseif isFiniteNumber(nextThresh) and nextThresh > needPts then
-			local upper = nextThresh - 1
-			local targetPts = math.clamp(math.floor((needPts + upper) * 0.5), needPts, upper)
+		if isFiniteNumber(nextThresh) and nextThresh > needPts then
+			-- Aim near the upper edge (~98%) of the selected stage so all 3 herd lanes
+			-- (including Lane 3's 1.5x rare rate) stay within ScopeReach.canShoot without entering areaIndex+1.
+			local span = nextThresh - needPts
+			local upper = nextThresh - math.max(1, math.floor(span * 0.02))
+			local targetPts = math.clamp(upper, needPts, math.max(needPts, nextThresh - 1))
 			frac = math.clamp(targetPts / pts, 0, 1)
+			if scopeReach ~= nil and typeof(scopeReach.reached) == "function" then
+				local usedPts = math.floor(pts * frac + 0.5)
+				local okChk, chkStage = pcall(scopeReach.reached, usedPts)
+				if okChk and isFiniteNumber(chkStage) and math.floor(chkStage) > areaIndex then
+					local midPts = math.clamp(math.floor((needPts + nextThresh - 1) * 0.5), needPts, math.max(needPts, nextThresh - 1))
+					frac = math.clamp(midPts / pts, 0, 1)
+				end
+			end
 		else
 			frac = math.clamp(needPts / pts, 0, 1)
 		end
 	end
 	Runtime.LastScopeUseAt = now
+	Runtime.LastScopeApplyPts = pts
 	fireRemoteSafe("ScopeUse", frac)
+	updateScopeInfoLabel()
 	return true
 end
 
@@ -3888,6 +4099,14 @@ end
 local function getLiveMutationChoices()
 	local out = { "None" }
 	local seen = { None = true }
+	local petsMod = loadSharedModule("Pets")
+	if petsMod ~= nil and typeof(petsMod.Mutations) == "table" then
+		for mName, mult in pairs(petsMod.Mutations) do
+			if typeof(mName) == "string" and mName ~= "" and isFiniteNumber(mult) then
+				MutationRankMap[mName] = mult
+			end
+		end
+	end
 	local luck = loadSharedModule("Luck")
 	if luck ~= nil and typeof(luck.Mutations) == "table" and #luck.Mutations > 0 then
 		for i = #luck.Mutations, 1, -1 do
@@ -4244,8 +4463,9 @@ local function resetAllDefaults()
 	table.clear(Runtime.TypeSkipWords)
 	Runtime.TypeAcceptedLabels = setmetatable({}, { __mode = "k" })
 	Runtime.TypeStuckSince = 0
-	Runtime.TypeAutoSubmitObserved = false
 	Runtime.TypePreferCaptureFocus = false
+	Runtime.LastScopeApplyPts = 0
+	Runtime.LastScopeInfoText = ""
 	Runtime.NextShotAt = 0
 	Runtime.InputOwner = "none"
 	clearInFlight()
@@ -4264,6 +4484,7 @@ local function resetAllDefaults()
 	safeSetElement(el.MinRarity, { Defaults.MinRarity })
 	safeSetElement(el.MinSize, { Defaults.MinSize })
 	safeSetElement(el.SelectedMutations, {})
+	safeSetElement(el.TargetPriority, { Defaults.TargetPriority })
 	setMutationSelectedLabel()
 	safeSetElement(el.AutoCompleteIndex, Defaults.AutoCompleteIndex)
 	safeSetElement(el.AutoEquipBest, Defaults.AutoEquipBest)
@@ -4358,6 +4579,8 @@ local function cleanup()
 	Runtime.LastSellAt = 0
 	Runtime.LastKeyboardUpgradeAt = 0
 	Runtime.LastScopeStage = 0
+	Runtime.LastScopeApplyPts = 0
+	Runtime.LastScopeInfoText = ""
 	Runtime.LastMutationText = ""
 	Runtime.LastIndexStatus = ""
 	Runtime.EventCheckRunning = false
@@ -4378,7 +4601,6 @@ local function cleanup()
 	table.clear(Runtime.IndexMissingTiers)
 	Runtime.IndexMissingPreview = ""
 	Runtime.TypeStuckSince = 0
-	Runtime.TypeAutoSubmitObserved = false
 	Runtime.TypePreferCaptureFocus = false
 	Runtime.InputOwner = "none"
 	clearInFlight()
@@ -4494,7 +4716,7 @@ local UpgradesTab = Window:CreateTab("Upgrades", 0)
 local ExtrasTab = Window:CreateTab("Extras", 0)
 local SettingsTab = Window:CreateTab("Settings", 0)
 
-local ScopeAreaChoices = getStaticScopeAreaList()
+local ScopeAreaChoices = buildScopeAreaList()
 
 HuntTab:CreateSection("Live Status")
 Runtime.Elements.StatusLabel = HuntTab:CreateLabel("Status: Idle")
@@ -4710,6 +4932,20 @@ Runtime.Elements.SelectedMutations = HuntTab:CreateDropdown({
 })
 Runtime.Elements.MutationsLabel = HuntTab:CreateLabel("Active Mutations: All")
 
+Runtime.Elements.TargetPriority = HuntTab:CreateDropdown({
+	Name = "Target Priority",
+	Options = TargetPriorityChoices,
+	CurrentOption = { State.TargetPriority },
+	MultipleOptions = false,
+	Flag = "TargetPriority",
+	Callback = safeCallback("TargetPriority", function(option)
+		if isUiMuted() then
+			return
+		end
+		State.TargetPriority = validateChoice(option, TargetPriorityChoices, Defaults.TargetPriority)
+	end),
+})
+
 IndexTab:CreateSection("Index Progress")
 Runtime.Elements.IndexStatusLabel = IndexTab:CreateLabel("Index: Syncing...")
 
@@ -4779,10 +5015,12 @@ Runtime.Elements.ScopeArea = PetsTab:CreateDropdown({
 			if not applied and not Runtime.Unloaded and State.ScopeArea == selected then
 				State.ScopeArea = prevScope
 				setScopeAreaDropdownUi(prevScope)
+				updateScopeInfoLabel()
 			end
 		end)
 	end),
 })
+Runtime.Elements.ScopeInfoLabel = PetsTab:CreateLabel("Scope: Max (Auto)")
 
 UpgradesTab:CreateSection("Auto Upgrades")
 Runtime.Elements.AutoKeyboard = UpgradesTab:CreateToggle({
@@ -4960,12 +5198,14 @@ for _, attrName in ipairs({ "UnlockedAnimals", "ScopePoints" }) do
 						end
 						if curStage > 0 and curStage ~= Runtime.LastScopeStage then
 							Runtime.LastScopeStage = curStage
-							local refreshed = buildScopeAreaList()
-							local scopeDrop = Runtime.Elements.ScopeArea
-							if scopeDrop ~= nil and typeof(scopeDrop.Refresh) == "function" and not Runtime.Unloaded then
-								withExecIdentity(function()
-									scopeDrop:Refresh(refreshed)
-								end)
+							refreshScopeAreaDropdown()
+						else
+							updateScopeInfoLabel()
+						end
+						local selIdx = parseScopeAreaIndex(State.ScopeArea)
+						if selIdx > 0 and (curStage == 0 or selIdx < curStage) and not isEventHuntOverrideActive() and not isIndexHuntOverrideActive() then
+							if Runtime.LastScopeApplyPts <= 0 or math.abs(pts - Runtime.LastScopeApplyPts) >= math.max(1, Runtime.LastScopeApplyPts * 0.08) then
+								applyScopeArea(State.ScopeArea, true)
 							end
 						end
 					end
@@ -4979,6 +5219,61 @@ for _, attrName in ipairs({ "UnlockedAnimals", "ScopePoints" }) do
 	end)
 	if okIdx and idxConn ~= nil then
 		table.insert(Runtime.Connections, idxConn)
+	end
+end
+
+local function watchStageForFog(st)
+	if Runtime.Unloaded or st == nil then
+		return
+	end
+	local okFog, fogConn = pcall(function()
+		return st:GetAttributeChangedSignal("Fogged"):Connect(function()
+			if not Runtime.Unloaded then
+				task.spawn(refreshScopeAreaDropdown)
+			end
+		end)
+	end)
+	if okFog and fogConn ~= nil then
+		table.insert(Runtime.Connections, fogConn)
+	end
+end
+
+local function bindStagesWatcher(stagesFolder)
+	if Runtime.Unloaded or stagesFolder == nil then
+		return
+	end
+	for _, st in ipairs(stagesFolder:GetChildren()) do
+		watchStageForFog(st)
+	end
+	local okAdd, addConn = pcall(function()
+		return stagesFolder.ChildAdded:Connect(function(child)
+			if not Runtime.Unloaded then
+				watchStageForFog(child)
+				task.spawn(refreshScopeAreaDropdown)
+			end
+		end)
+	end)
+	if okAdd and addConn ~= nil then
+		table.insert(Runtime.Connections, addConn)
+	end
+end
+
+do
+	local stagesFolder = workspace:FindFirstChild("Stages")
+	if stagesFolder ~= nil then
+		bindStagesWatcher(stagesFolder)
+	else
+		local okWs, wsConn = pcall(function()
+			return workspace.ChildAdded:Connect(function(child)
+				if not Runtime.Unloaded and child.Name == "Stages" then
+					bindStagesWatcher(child)
+					task.spawn(refreshScopeAreaDropdown)
+				end
+			end)
+		end)
+		if okWs and wsConn ~= nil then
+			table.insert(Runtime.Connections, wsConn)
+		end
 	end
 end
 
@@ -5022,13 +5317,7 @@ do
 			mutDrop:Refresh(liveMuts)
 		end)
 	end
-	local refreshed = buildScopeAreaList()
-	local scopeDrop = Runtime.Elements.ScopeArea
-	if scopeDrop ~= nil and typeof(scopeDrop.Refresh) == "function" and not Runtime.Unloaded then
-		withExecIdentity(function()
-			scopeDrop:Refresh(refreshed)
-		end)
-	end
+	refreshScopeAreaDropdown()
 end
 task.spawn(function()
 	local ok, err = pcall(refreshIndexPlan, false)
@@ -5046,6 +5335,7 @@ end)
 if not cfgOk then
 	warn("HuntHub LoadConfiguration failed: " .. tostring(cfgErr))
 end
+updateScopeInfoLabel()
 
 if State.AutoHuntEvent and not Runtime.Unloaded then
 	task.spawn(syncEventHuntState)
