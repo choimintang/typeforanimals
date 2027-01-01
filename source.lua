@@ -66,7 +66,7 @@ local CONFIG_FOLDER = "HuntHub"
 local CONFIG_FILE = "config"
 local CONFIG_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".rfld"
 
-local SCRIPT_VERSION = "2.0.2"
+local SCRIPT_VERSION = "2.0.3"
 local SCRIPT_CHANNEL = "dev"
 local REMOTE_SOURCE_URL = "https://raw.githubusercontent.com/choimintang/typeforanimals/refs/heads/" .. SCRIPT_CHANNEL .. "/source.lua"
 
@@ -2435,17 +2435,30 @@ local function findBestTarget()
 		return nil, nil, nil, "ScopeReach missing"
 	end
 	local selectedAreaIdx = getSelectedScopeAreaIndex()
-	if selectedAreaIdx > 0 and next(Runtime.StageZBoundsCache) == nil then
+	local indexOverride = isIndexHuntOverrideActive()
+	local eventOverride = isEventHuntOverrideActive()
+	local preferMaxStage = 0
+	if selectedAreaIdx == 0 and not indexOverride and not eventOverride then
+		local pts = math.max(tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0, 0)
+		if typeof(scopeReach.reached) == "function" then
+			local okR, rVal = pcall(scopeReach.reached, pts)
+			if okR and isFiniteNumber(rVal) and rVal >= 1 then
+				preferMaxStage = math.floor(rVal)
+			end
+		end
+	end
+	if (selectedAreaIdx > 0 or preferMaxStage > 0) and next(Runtime.StageZBoundsCache) == nil then
 		rebuildStageZBoundsCache()
 	end
 	local leftX = (herd ~= nil and isFiniteNumber(herd.LeftX)) and herd.LeftX or nil
 	local priority = State.TargetPriority or Defaults.TargetPriority
-	local indexOverride = isIndexHuntOverrideActive()
 	local _, _, hrp = getCharacterParts()
 	local origin = hrp ~= nil and hrp.Position or nil
 	local bestModel = nil
 	local bestId = nil
 	local bestPos = nil
+	local bestStage = -1
+	local bestInMax = false
 	local bestCash = -1
 	local bestOdds = -1
 	local bestRank = -1
@@ -2499,6 +2512,26 @@ local function findBestTarget()
 		if selectedAreaIdx > 0 and not isTargetInSelectedArea(child, hitPos, scopeReach, eggs, selectedAreaIdx, meta) then
 			continue
 		end
+		local targetStage = meta.stage or 0
+		if preferMaxStage > 0 then
+			local resolvedStage = 0
+			for sIdx, b in pairs(Runtime.StageZBoundsCache) do
+				if hitPos.Z >= b[1] and hitPos.Z <= b[2] then
+					resolvedStage = sIdx
+					break
+				end
+			end
+			if resolvedStage == 0 and typeof(scopeReach.stageAt) == "function" then
+				local okPos, _, posStage = pcall(scopeReach.stageAt, hitPos.Z)
+				if okPos and isFiniteNumber(posStage) and posStage >= 1 then
+					resolvedStage = math.floor(posStage)
+				end
+			end
+			if resolvedStage > 0 then
+				targetStage = resolvedStage
+			end
+		end
+		local inMax = preferMaxStage > 0 and targetStage >= preferMaxStage
 		local sizeVal = child:GetAttribute("Size") or child:GetAttribute("Scale") or 1
 		local numSize = isFiniteNumber(sizeVal) and sizeVal or 1
 		local mutVal = child:GetAttribute("Mutation")
@@ -2530,6 +2563,10 @@ local function findBestTarget()
 		local better = false
 		if bestModel == nil then
 			better = true
+		elseif preferMaxStage > 0 and inMax ~= bestInMax then
+			better = inMax
+		elseif preferMaxStage > 0 and not inMax and targetStage ~= bestStage then
+			better = targetStage > bestStage
 		else
 			better = isBetterHuntTarget(priority, cash, odds, rank, mutRank, numSize, dist, bestCash, bestOdds, bestRank, bestMutRank, bestSize, bestDist)
 		end
@@ -2537,6 +2574,8 @@ local function findBestTarget()
 			bestModel = child
 			bestId = herdId
 			bestPos = hitPos
+			bestStage = targetStage
+			bestInMax = inMax
 			bestCash = cash
 			bestOdds = odds
 			bestRank = rank
@@ -2603,6 +2642,12 @@ local function fireAtTarget()
 	if scopeReach == nil or typeof(scopeReach.canShoot) ~= "function" then
 		setStatusField("Hunt", "Hunting | ScopeReach missing")
 		return 0.5
+	end
+	if parseScopeAreaIndex(State.ScopeArea) == 0 and not isIndexHuntOverrideActive() and typeof(applyScopeArea) == "function" then
+		local curUse = tonumber(LocalPlayer:GetAttribute("ScopeUse"))
+		if isFiniteNumber(curUse) and curUse < 0.999 and (now - Runtime.LastScopeUseAt) >= 0.5 then
+			applyScopeArea("Max (Auto)", true)
+		end
 	end
 	local targetModel, herdId, hitPos, reason = findBestTarget()
 	if targetModel == nil or herdId == nil or hitPos == nil then
@@ -6147,7 +6192,12 @@ for _, attrName in ipairs({ "UnlockedAnimals", "ScopePoints" }) do
 							updateScopeInfoLabel()
 						end
 						local selIdx = parseScopeAreaIndex(State.ScopeArea)
-						if selIdx > 0 and (curStage == 0 or selIdx < curStage) and not isEventHuntOverrideActive() then
+						if selIdx == 0 and not isIndexHuntOverrideActive() then
+							local curUse = tonumber(LocalPlayer:GetAttribute("ScopeUse"))
+							if isFiniteNumber(curUse) and curUse < 0.999 then
+								applyScopeArea("Max (Auto)", true)
+							end
+						elseif selIdx > 0 and (curStage == 0 or selIdx < curStage) and not isEventHuntOverrideActive() then
 							if Runtime.LastScopeApplyPts <= 0 or math.abs(pts - Runtime.LastScopeApplyPts) >= math.max(1, Runtime.LastScopeApplyPts * 0.08) then
 								applyScopeArea(State.ScopeArea, true)
 							end
