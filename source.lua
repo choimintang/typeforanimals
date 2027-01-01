@@ -66,7 +66,7 @@ local CONFIG_FOLDER = "HuntHub"
 local CONFIG_FILE = "config"
 local CONFIG_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".rfld"
 
-local SCRIPT_VERSION = "2.0.0"
+local SCRIPT_VERSION = "2.0.1"
 local SCRIPT_CHANNEL = "dev"
 local REMOTE_SOURCE_URL = "https://raw.githubusercontent.com/choimintang/typeforanimals/refs/heads/" .. SCRIPT_CHANNEL .. "/source.lua"
 
