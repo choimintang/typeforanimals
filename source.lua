@@ -66,7 +66,7 @@ local CONFIG_FOLDER = "HuntHub"
 local CONFIG_FILE = "config"
 local CONFIG_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".rfld"
 
-local SCRIPT_VERSION = "2.0.1"
+local SCRIPT_VERSION = "2.0.2"
 local SCRIPT_CHANNEL = "dev"
 local REMOTE_SOURCE_URL = "https://raw.githubusercontent.com/choimintang/typeforanimals/refs/heads/" .. SCRIPT_CHANNEL .. "/source.lua"
 
@@ -315,6 +315,8 @@ local Runtime = {
 	TypeStuckSince = 0,
 	TypeAttemptSeq = 0,
 	TypePreferCaptureFocus = false,
+	TypeSessionLockedGui = nil,
+	TypeSessionLockedAt = 0,
 	NextShotAt = 0,
 	InputOwner = "none",
 	InFlight = nil,
@@ -2347,8 +2349,12 @@ local function bindHuntListeners()
 				inf.status = "refused"
 				inf.reason = typeof(reason) == "string" and reason or "Refused"
 				inf.resolvedAt = os.clock()
-				if inf.kind == "type" and typeof(inf.word) == "string" and inf.word ~= "" and reason ~= "Wait" then
-					Runtime.TypeSkipWords[inf.word] = os.clock() + 3.0
+				if inf.kind == "type" then
+					if typeof(inf.word) == "string" and inf.word ~= "" and reason ~= "Wait" then
+						Runtime.TypeSkipWords[inf.word] = os.clock() + 3.0
+					end
+					Runtime.TypeSessionLockedGui = nil
+					Runtime.TypeSessionLockedAt = 0
 				end
 				clearInFlight()
 				Runtime.LastSubmittedWord = ""
@@ -3270,6 +3276,8 @@ local function startAutoTypeLoop()
 			pruneIdMap(Runtime.TypeSkipWords, now)
 			if LocalPlayer:GetAttribute("AfkTraining") == true or not LocalPlayer:GetAttribute("TypingHunt") then
 				Runtime.TypeStuckSince = 0
+				Runtime.TypeSessionLockedGui = nil
+				Runtime.TypeSessionLockedAt = 0
 				if Runtime.InputOwner == "type" then
 					Runtime.InputOwner = "none"
 					if Runtime.InFlight ~= nil and Runtime.InFlight.kind == "type" then
@@ -3287,11 +3295,21 @@ local function startAutoTypeLoop()
 				Runtime.InputOwner = "type"
 				local gui, lens, box = getTypeHuntRefs()
 				local _, _, typeHrp = getCharacterParts()
+				if gui ~= nil and Runtime.TypeSessionLockedGui ~= nil and Runtime.TypeSessionLockedGui ~= gui then
+					Runtime.TypeSessionLockedGui = nil
+					Runtime.TypeSessionLockedAt = 0
+				end
 				if gui == nil or lens == nil or box == nil then
 					Runtime.TypeStuckSince = 0
+					if gui == nil then
+						Runtime.TypeSessionLockedGui = nil
+						Runtime.TypeSessionLockedAt = 0
+					end
 					waitWake(Runtime.TypeWakeSignal, 0.25, validType)
 				elseif isWorldEventActive() then
 					Runtime.TypeStuckSince = 0
+					Runtime.TypeSessionLockedGui = nil
+					Runtime.TypeSessionLockedAt = 0
 					clearInFlight()
 					Runtime.LastSubmittedWord = ""
 					Runtime.LastSubmittedAt = 0
@@ -3302,6 +3320,20 @@ local function startAutoTypeLoop()
 					Runtime.TypeStuckSince = 0
 					setStatusField("Type", "Waiting shot")
 					waitWake(Runtime.TypeWakeSignal, 0.15, validType)
+				elseif Runtime.TypeSessionLockedGui == gui then
+					-- TypeHunt always exits after 1 accepted catch (Hunt.txt calls waitBusy() -> exit()).
+					-- Never type a second word into the same ScreenGui session while waiting for exit().
+					Runtime.TypeStuckSince = 0
+					if Runtime.TypeSessionLockedAt > 0 and (now - Runtime.TypeSessionLockedAt) >= 8.0 then
+						Runtime.TypeSessionLockedGui = nil
+						Runtime.TypeSessionLockedAt = 0
+						triggerLeaveTypeHunt(gui)
+						setStatusField("Type", "Closing stale lens")
+						waitWake(Runtime.TypeWakeSignal, 0.4, validType)
+					else
+						setStatusField("Type", string.format("Caught — closing lens | Caught: %d", Runtime.CaughtCount))
+						waitWake(Runtime.TypeWakeSignal, 0.2, validType)
+					end
 				elseif not lens.Visible then
 					ensureLensWatcher(lens)
 					if Runtime.TypeStuckSince == 0 then
@@ -3384,28 +3416,40 @@ local function startAutoTypeLoop()
 								if Runtime.InFlight == attempt then
 									clearInFlight()
 								end
-								Runtime.LastSubmittedWord = ""
-								Runtime.LastSubmittedAt = 0
-								if box.Parent ~= nil then
-									local okT, curT = pcall(function()
-										return box.Text
-									end)
-									if okT and curT == cleanWord then
-										pcall(function()
-											box.Text = ""
+								-- Double-check whether the word actually got accepted right as submit returned false
+								local lateAccept, lateWhy = hasTypeStartedEnter(attempt, gui, lens)
+								if lateAccept and lateWhy ~= "closed" then
+									Runtime.TypeSessionLockedGui = gui
+									Runtime.TypeSessionLockedAt = os.clock()
+									setStatusField("Type", "Waiting server: " .. word)
+									waitWake(Runtime.TypeWakeSignal, 0.2, validType)
+								else
+									Runtime.LastSubmittedWord = ""
+									Runtime.LastSubmittedAt = 0
+									if box.Parent ~= nil then
+										local okT, curT = pcall(function()
+											return box.Text
 										end)
+										if okT and curT == cleanWord then
+											pcall(function()
+												box.Text = ""
+											end)
+										end
+									end
+									if submitMethod == "miss" or submitMethod == "no_target" or submitMethod == "autoenter_miss" then
+										Runtime.TypeSkipWords[word] = os.clock() + 1.2
+										waitWake(Runtime.TypeWakeSignal, 0.35, validType)
+									elseif submitMethod ~= "cancelled" and submitMethod ~= "busy" and submitMethod ~= "closed" then
+										Runtime.TypeSkipWords[word] = os.clock() + 1.5
+										waitWake(Runtime.TypeWakeSignal, 0.25, validType)
+									else
+										waitWake(Runtime.TypeWakeSignal, 0.15, validType)
 									end
 								end
-								if submitMethod == "miss" or submitMethod == "no_target" or submitMethod == "autoenter_miss" then
-									Runtime.TypeSkipWords[word] = os.clock() + 1.2
-									task.wait(0.25)
-								elseif submitMethod ~= "cancelled" and submitMethod ~= "busy" and submitMethod ~= "closed" then
-									Runtime.TypeSkipWords[word] = os.clock() + 1.5
-									task.wait(0.2)
-								else
-									task.wait(0.15)
-								end
 							else
+								-- Lock this TypeHunt ScreenGui immediately so we never send a second word into it
+								Runtime.TypeSessionLockedGui = gui
+								Runtime.TypeSessionLockedAt = os.clock()
 								setStatusField("Type", "Waiting server: " .. word)
 								local verdict, verdictReason = waitForTypeServerAcceptance(myGen, attempt, gui, lens, box)
 								if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
@@ -3425,22 +3469,31 @@ local function startAutoTypeLoop()
 										Runtime.TypeAcceptedLabels[wordLabel] = word
 									end
 									Runtime.TypeSkipWords[word] = os.clock() + 2.5
+									-- Keep TypeSessionLockedGui set until TypeHunt.exit() disables this ScreenGui!
+									Runtime.TypeSessionLockedGui = gui
+									Runtime.TypeSessionLockedAt = os.clock()
 									setStatusField("Type", string.format("Accepted %s | Caught: %d", word, Runtime.CaughtCount))
-									task.wait(0.05)
+									waitWake(Runtime.TypeWakeSignal, 0.2, validType)
 								elseif verdict == "refused" then
+									Runtime.TypeSessionLockedGui = nil
+									Runtime.TypeSessionLockedAt = 0
 									if verdictReason ~= "Wait" then
 										Runtime.TypeSkipWords[word] = os.clock() + 3.0
 									end
 									setStatusField("Type", "Typing | Refused: " .. tostring(verdictReason))
-									task.wait(0.15)
+									waitWake(Runtime.TypeWakeSignal, 0.15, validType)
 								elseif verdict == "timeout" then
+									if verdictReason == "released" then
+										Runtime.TypeSessionLockedGui = nil
+										Runtime.TypeSessionLockedAt = 0
+									end
 									Runtime.LastSubmittedWord = ""
 									Runtime.LastSubmittedAt = 0
 									Runtime.TypeSkipWords[word] = os.clock() + 2.5
 									setStatusField("Type", "Typing | Server timeout")
-									task.wait(0.2)
+									waitWake(Runtime.TypeWakeSignal, 0.2, validType)
 								else
-									task.wait(0.1)
+									waitWake(Runtime.TypeWakeSignal, 0.1, validType)
 								end
 							end
 						end
@@ -5216,6 +5269,8 @@ local function resetAllDefaults()
 	Runtime.TypeAcceptedLabels = setmetatable({}, { __mode = "k" })
 	Runtime.TypeStuckSince = 0
 	Runtime.TypePreferCaptureFocus = false
+	Runtime.TypeSessionLockedGui = nil
+	Runtime.TypeSessionLockedAt = 0
 	Runtime.LastScopeApplyPts = 0
 	Runtime.LastScopeInfoText = ""
 	Runtime.LastTelemetryText = ""
@@ -5406,6 +5461,8 @@ local function cleanup()
 	Runtime.IndexMissingPreview = ""
 	Runtime.TypeStuckSince = 0
 	Runtime.TypePreferCaptureFocus = false
+	Runtime.TypeSessionLockedGui = nil
+	Runtime.TypeSessionLockedAt = 0
 	Runtime.InputOwner = "none"
 	clearInFlight()
 	Runtime.LastInputAt = 0
