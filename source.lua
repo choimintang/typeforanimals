@@ -45,6 +45,22 @@ local CONFIG_FOLDER = "HuntHub"
 local CONFIG_FILE = "config"
 local CONFIG_PATH = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ".rfld"
 
+local SCRIPT_VERSION = "2.0.0"
+local SCRIPT_CHANNEL = "typehunt-server-accept"
+local REMOTE_SOURCE_URL = "https://raw.githubusercontent.com/choimintang/typeforanimals/refs/heads/" .. SCRIPT_CHANNEL .. "/source.lua"
+
+local ThemeChoices = {
+	"Ocean",
+	"Default",
+	"AmberGlow",
+	"Amethyst",
+	"Bloom",
+	"DarkBlue",
+	"Green",
+	"Light",
+	"Serenity",
+}
+
 local TierChoices = {
 	"Common",
 	"Uncommon",
@@ -167,7 +183,9 @@ local Defaults = {
 	AutoOfflineClaim = false,
 	AutoFreeChest = false,
 	LuckySwitch = false,
+	RareCatchNotify = true,
 	ScopeArea = "Max (Auto)",
+	UiTheme = "Ocean",
 	AntiAfk = true,
 }
 
@@ -191,7 +209,9 @@ local State = {
 	AutoOfflineClaim = Defaults.AutoOfflineClaim,
 	AutoFreeChest = Defaults.AutoFreeChest,
 	LuckySwitch = Defaults.LuckySwitch,
+	RareCatchNotify = Defaults.RareCatchNotify,
 	ScopeArea = Defaults.ScopeArea,
+	UiTheme = Defaults.UiTheme,
 	AntiAfk = Defaults.AntiAfk,
 }
 
@@ -299,10 +319,35 @@ local Runtime = {
 	LastPetStatus = "",
 	LastResetStatus = "",
 	LastScopeInfoText = "",
+	LastTelemetryText = "",
+	LastBestCatchText = "",
+	LastServerSyncText = "",
 	EquipNextIn = 0,
+	LastEquipAutoAt = 0,
+	LastMoneyTriggerAt = 0,
 	LastPenUpgradeAt = 0,
 	LastDeskUpgradeAt = 0,
 	LastKeyboardUpgradeAt = 0,
+	SessionStartedAt = os.clock(),
+	AdaptiveShotMargin = 0.015,
+	CleanCatchStreak = 0,
+	BestCatchCash = 0,
+	BestCatchSummary = "",
+	LastTargetSummary = "",
+	AnimalMetaCache = {},
+	StageZBoundsCache = {},
+	TierLabelCache = {},
+	HerdViewCache = nil,
+	HerdViewConn = nil,
+	LensWatchInst = nil,
+	LensWatchConns = {},
+	HuntWakeSignal = Instance.new("BindableEvent"),
+	TypeWakeSignal = Instance.new("BindableEvent"),
+	HuntWakeSeq = 0,
+	TypeWakeSeq = 0,
+	SyncCounts = { Areas = 0, Tiers = 0, Sizes = 0, Mutations = 0 },
+	SyncInProgress = false,
+	Window = nil,
 	Rayfield = nil,
 	Elements = {},
 }
@@ -611,6 +656,101 @@ local syncEventHuntState = nil
 local applyScopeArea = nil
 local refreshIndexPlan = nil
 local updateQuestStatusLabel = nil
+local syncLiveGameData = nil
+local hotReloadScript = nil
+
+local function wakeHuntLoop()
+	Runtime.HuntWakeSeq = Runtime.HuntWakeSeq + 1
+	if Runtime.HuntWakeSignal ~= nil and not Runtime.Unloaded then
+		Runtime.HuntWakeSignal:Fire()
+	end
+end
+
+local function wakeTypeLoop()
+	Runtime.TypeWakeSeq = Runtime.TypeWakeSeq + 1
+	if Runtime.TypeWakeSignal ~= nil and not Runtime.Unloaded then
+		Runtime.TypeWakeSignal:Fire()
+	end
+end
+
+local function waitWake(signal, maxSeconds, isStillValid)
+	if maxSeconds <= 0 then
+		return
+	end
+	if Runtime.Unloaded or (isStillValid ~= nil and not isStillValid()) then
+		return
+	end
+	if signal == nil then
+		task.wait(maxSeconds)
+		return
+	end
+	local co = coroutine.running()
+	local resumed = false
+	local conn = nil
+	local timer = nil
+	local function resumeNow()
+		if resumed then
+			return
+		end
+		resumed = true
+		if conn ~= nil then
+			conn:Disconnect()
+			conn = nil
+		end
+		if timer ~= nil and timer ~= coroutine.running() then
+			pcall(task.cancel, timer)
+			timer = nil
+		end
+		if coroutine.status(co) == "suspended" then
+			pcall(task.spawn, co)
+		end
+	end
+	conn = signal.Event:Connect(resumeNow)
+	timer = task.delay(maxSeconds, resumeNow)
+	coroutine.yield()
+	if conn ~= nil then
+		conn:Disconnect()
+		conn = nil
+	end
+	if timer ~= nil and timer ~= coroutine.running() then
+		pcall(task.cancel, timer)
+		timer = nil
+	end
+end
+
+local function formatUptime(sec)
+	sec = math.max(0, math.floor(tonumber(sec) or 0))
+	local h = math.floor(sec / 3600)
+	local m = math.floor((sec % 3600) / 60)
+	local s = sec % 60
+	if h > 0 then
+		return string.format("%dh %02dm", h, m)
+	end
+	return string.format("%02dm %02ds", m, s)
+end
+
+local function updateTelemetryLabels()
+	if Runtime.Unloaded then
+		return
+	end
+	local elapsed = math.max(1, os.clock() - (Runtime.SessionStartedAt or os.clock()))
+	local cpm = (Runtime.CaughtCount / elapsed) * 60
+	local cadenceMs = math.floor((Runtime.AdaptiveShotMargin or 0.015) * 1000 + 0.5)
+	local teleText = string.format(
+		"Caught: %d (%.1f/m) | Typed: %d | Uptime: %s | +%dms",
+		Runtime.CaughtCount,
+		cpm,
+		Runtime.TypeSubmitCount,
+		formatUptime(elapsed),
+		cadenceMs
+	)
+	safeSetLabel(Runtime.Elements.TelemetryLabel, teleText, "LastTelemetryText")
+	local bestText = Runtime.BestCatchSummary ~= "" and ("Best Catch: " .. Runtime.BestCatchSummary) or "Best Catch: None yet"
+	if Runtime.LastTargetSummary ~= "" and isHuntActive() then
+		bestText = bestText .. " | Last: " .. Runtime.LastTargetSummary
+	end
+	safeSetLabel(Runtime.Elements.BestCatchLabel, bestText, "LastBestCatchText")
+end
 
 local function startStatusRenderer()
 	Runtime.StatusGen = Runtime.StatusGen + 1
@@ -629,7 +769,8 @@ local function startStatusRenderer()
 			end
 			local composed = "Status: " .. composeStatusText()
 			safeSetLabel(Runtime.Elements.StatusLabel, composed, "LastRenderedStatus")
-			task.wait(0.35)
+			updateTelemetryLabels()
+			task.wait(0.25)
 		end
 		if myGen == Runtime.StatusGen then
 			Runtime.StatusTask = nil
@@ -772,11 +913,7 @@ local function fireRemoteSafe(name, ...)
 	if remote == nil or remote.Parent == nil then
 		return false, "missing"
 	end
-	local args = { ... }
-	local argCount = select("#", ...)
-	local ok, err = pcall(function()
-		remote:FireServer(table.unpack(args, 1, argCount))
-	end)
+	local ok, err = pcall(remote.FireServer, remote, ...)
 	if not ok then
 		logRemoteError(name, err)
 		return false, tostring(err)
@@ -868,15 +1005,87 @@ local function getSelectedScopeAreaIndex()
 	return parseScopeAreaIndex(State.ScopeArea)
 end
 
-local function isTargetInSelectedArea(child, hitPos, scopeReach, eggs, selectedAreaIdx)
+local function rebuildStageZBoundsCache()
+	local bounds = {}
+	local stagesFolder = workspace:FindFirstChild("Stages")
+	if stagesFolder ~= nil then
+		local scopeReach = loadSharedModule("ScopeReach")
+		for _, st in ipairs(stagesFolder:GetChildren()) do
+			local idx = tonumber(string.match(st.Name, "^Stage(%d+)$"))
+			if idx ~= nil then
+				local open = st:GetAttribute("Fogged") ~= true
+				if open and scopeReach ~= nil and typeof(scopeReach.isOpen) == "function" then
+					local okO, resO = pcall(scopeReach.isOpen, st)
+					if okO and resO == false then
+						open = false
+					end
+				end
+				if open then
+					local sZ = st:GetAttribute("StartZ")
+					local eZ = st:GetAttribute("EndZ")
+					if isFiniteNumber(sZ) and isFiniteNumber(eZ) then
+						bounds[math.floor(idx)] = { math.min(sZ, eZ), math.max(sZ, eZ) }
+					end
+				end
+			end
+		end
+	end
+	Runtime.StageZBoundsCache = bounds
+	return bounds
+end
+
+local function getAnimalMeta(eggs, animalName)
+	local cached = Runtime.AnimalMetaCache[animalName]
+	if cached ~= nil then
+		return cached
+	end
+	local okA, isAnim = pcall(eggs.isAnimal, animalName)
+	if not okA or isAnim ~= true then
+		local meta = { isAnimal = false, tier = nil, rank = 0, stage = 0 }
+		Runtime.AnimalMetaCache[animalName] = meta
+		return meta
+	end
+	local tier = nil
+	if typeof(eggs.tierOf) == "function" then
+		local okT, tVal = pcall(eggs.tierOf, animalName)
+		if okT and typeof(tVal) == "string" then
+			tier = tVal
+		end
+	end
+	local rank = 0
+	if tier ~= nil and typeof(eggs.TierRank) == "table" and isFiniteNumber(eggs.TierRank[tier]) then
+		rank = eggs.TierRank[tier]
+	end
+	local stage = 0
+	if typeof(eggs.stageOf) == "function" then
+		local okS, sVal = pcall(eggs.stageOf, animalName)
+		if okS and isFiniteNumber(sVal) and sVal >= 1 then
+			stage = math.floor(sVal)
+		end
+	end
+	local meta = { isAnimal = true, tier = tier, rank = rank, stage = stage }
+	Runtime.AnimalMetaCache[animalName] = meta
+	return meta
+end
+
+local function isTargetInSelectedArea(child, hitPos, scopeReach, eggs, selectedAreaIdx, animalMeta)
 	if selectedAreaIdx == nil or selectedAreaIdx <= 0 then
 		return true
 	end
-	if scopeReach ~= nil and typeof(scopeReach.stageAt) == "function" and hitPos ~= nil then
-		local okPos, _, posStage = pcall(scopeReach.stageAt, hitPos.Z)
-		if okPos and isFiniteNumber(posStage) and posStage >= 1 then
-			return math.floor(posStage) == selectedAreaIdx
+	if hitPos ~= nil then
+		local b = Runtime.StageZBoundsCache[selectedAreaIdx]
+		if b ~= nil then
+			return hitPos.Z >= b[1] and hitPos.Z <= b[2]
 		end
+		if scopeReach ~= nil and typeof(scopeReach.stageAt) == "function" then
+			local okPos, _, posStage = pcall(scopeReach.stageAt, hitPos.Z)
+			if okPos and isFiniteNumber(posStage) and posStage >= 1 then
+				return math.floor(posStage) == selectedAreaIdx
+			end
+		end
+	end
+	if animalMeta ~= nil and isFiniteNumber(animalMeta.stage) and animalMeta.stage >= 1 then
+		return animalMeta.stage == selectedAreaIdx
 	end
 	if eggs ~= nil and typeof(eggs.stageOf) == "function" then
 		local okStage, animalStage = pcall(eggs.stageOf, child.Name)
@@ -1762,7 +1971,7 @@ end
 local function getMinInputGap()
 	local herd = loadSharedModule("Herd")
 	local base = (herd ~= nil and isFiniteNumber(herd.ShotCooldown)) and herd.ShotCooldown or 0.3
-	return base + 0.08
+	return base + math.clamp(Runtime.AdaptiveShotMargin or 0.015, 0.01, 0.15)
 end
 
 local function clearInFlight()
@@ -1935,6 +2144,100 @@ local function startAutoTrainLoop(isCyclePhase)
 	end)
 end
 
+local function ensureHerdViewWatcher()
+	if Runtime.Unloaded then
+		return nil
+	end
+	local hv = Runtime.HerdViewCache
+	if hv == nil or hv.Parent == nil then
+		hv = workspace:FindFirstChild("HerdView")
+		if hv ~= nil then
+			Runtime.HerdViewCache = hv
+			if Runtime.HerdViewConn ~= nil then
+				pcall(function()
+					Runtime.HerdViewConn:Disconnect()
+				end)
+				Runtime.HerdViewConn = nil
+			end
+			local okConn, conn = pcall(function()
+				return hv.ChildAdded:Connect(function()
+					if not Runtime.Unloaded and isHuntActive() then
+						wakeHuntLoop()
+					end
+				end)
+			end)
+			if okConn and conn ~= nil then
+				Runtime.HerdViewConn = conn
+				table.insert(Runtime.Connections, conn)
+			end
+		end
+	end
+	return hv
+end
+
+local function recordCatchTelemetry(animalName, scale, mutation)
+	local numScale = isFiniteNumber(scale) and scale or 1
+	local cleanMut = (typeof(mutation) == "string" and mutation ~= "" and mutation ~= "None") and mutation or nil
+	local eggs = loadSharedModule("Eggs")
+	local petsMod = loadSharedModule("Pets")
+	local luck = loadSharedModule("Luck")
+	local cash = 0
+	if petsMod ~= nil and typeof(petsMod.cash) == "function" then
+		local okC, cVal = pcall(petsMod.cash, {
+			animal = animalName,
+			scale = numScale,
+			mutation = cleanMut,
+		})
+		if okC and isFiniteNumber(cVal) then
+			cash = cVal
+		end
+	end
+	local tier = nil
+	local rank = 0
+	if eggs ~= nil and typeof(eggs.isAnimal) == "function" then
+		local meta = getAnimalMeta(eggs, animalName)
+		tier = meta.tier
+		rank = meta.rank or 0
+	end
+	local sizeTag = ""
+	if numScale > 1 then
+		if luck ~= nil and typeof(luck.sizeName) == "function" then
+			local okSn, sn = pcall(luck.sizeName, numScale)
+			if okSn and typeof(sn) == "string" and sn ~= "" and sn ~= "Normal" then
+				sizeTag = sn
+			end
+		end
+		if sizeTag == "" then
+			sizeTag = tostring(numScale) .. "x"
+		end
+	end
+	local parts = {}
+	if sizeTag ~= "" then
+		table.insert(parts, sizeTag)
+	end
+	if cleanMut ~= nil then
+		table.insert(parts, cleanMut)
+	end
+	table.insert(parts, animalName)
+	local label = table.concat(parts, " ")
+	local summary = cash > 0 and (label .. " ($" .. formatShortNumber(cash) .. "/s)") or label
+	Runtime.LastTargetSummary = summary
+	local isNewBest = cash > 0 and cash > (Runtime.BestCatchCash or 0)
+	if isNewBest then
+		Runtime.BestCatchCash = cash
+		Runtime.BestCatchSummary = summary
+	end
+	if State.RareCatchNotify then
+		local mutMult = cleanMut ~= nil and getMutationRank(petsMod, cleanMut) or 0
+		local isNotable = isNewBest or rank >= 6 or numScale >= 5 or mutMult >= 10
+		if isNotable then
+			local title = isNewBest and "New Best Catch!" or "Rare Catch!"
+			local tierPrefix = tier ~= nil and ("[" .. tier .. "] ") or ""
+			notifyUser(title, tierPrefix .. summary, 4)
+		end
+	end
+end
+
 local function bindHuntListeners()
 	if Runtime.HuntListenersBound or Runtime.Unloaded then
 		return
@@ -1944,7 +2247,7 @@ local function bindHuntListeners()
 	if herdKill == nil or herdRefused == nil then
 		return
 	end
-	local killConn = herdKill.OnClientEvent:Connect(function(herdId, killerUserId, animalName)
+	local killConn = herdKill.OnClientEvent:Connect(function(herdId, killerUserId, animalName, scale, mutation)
 		if Runtime.Unloaded then
 			return
 		end
@@ -1967,16 +2270,26 @@ local function bindHuntListeners()
 			if typeof(animalName) == "string" then
 				Runtime.CaughtCount = Runtime.CaughtCount + 1
 				Runtime.RefusalStreak = 0
+				Runtime.CleanCatchStreak = (Runtime.CleanCatchStreak or 0) + 1
+				if Runtime.CleanCatchStreak >= 5 and (Runtime.AdaptiveShotMargin or 0.015) > 0.015 then
+					Runtime.AdaptiveShotMargin = math.max(0.015, Runtime.AdaptiveShotMargin - 0.005)
+					Runtime.CleanCatchStreak = 0
+				end
 				Runtime.LastSubmittedWord = ""
 				Runtime.LastSubmittedAt = 0
 				task.spawn(trySkipCutscene)
+				task.spawn(recordCatchTelemetry, animalName, scale, mutation)
 			end
+			wakeHuntLoop()
+			wakeTypeLoop()
 		elseif herdId ~= nil and Runtime.InFlight ~= nil and Runtime.InFlight.herdId == herdId then
 			local inf = Runtime.InFlight
 			inf.status = "refused"
 			inf.reason = "Stolen"
 			inf.resolvedAt = os.clock()
 			clearInFlight()
+			wakeHuntLoop()
+			wakeTypeLoop()
 		end
 	end)
 	local refusedConn = herdRefused.OnClientEvent:Connect(function(herdId, reason)
@@ -2008,23 +2321,28 @@ local function bindHuntListeners()
 			end
 		end
 		if typeof(reason) ~= "string" then
+			wakeHuntLoop()
+			wakeTypeLoop()
 			return
 		end
 		local now = os.clock()
 		Runtime.RefusalStreak = Runtime.RefusalStreak + 1
+		Runtime.CleanCatchStreak = 0
 		if reason == "Gone" or reason == "Yours" or reason == "Reserved" or reason == "Tutorial" then
 			if herdId ~= nil then
 				Runtime.SkipIds[herdId] = now + 8
 			end
 			if reason == "Reserved" then
-				Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 0.8)
-				Runtime.InputPauseUntil = math.max(Runtime.InputPauseUntil, now + 0.8)
+				Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 0.5)
+				Runtime.InputPauseUntil = math.max(Runtime.InputPauseUntil, now + 0.5)
 			end
 		elseif reason == "Wait" then
-			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 0.8)
-			Runtime.InputPauseUntil = math.max(Runtime.InputPauseUntil, now + 0.8)
+			Runtime.AdaptiveShotMargin = math.min(0.12, (Runtime.AdaptiveShotMargin or 0.015) + 0.025)
+			local waitBackoff = Runtime.RefusalStreak >= 2 and 0.65 or 0.35
+			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + waitBackoff)
+			Runtime.InputPauseUntil = math.max(Runtime.InputPauseUntil, now + waitBackoff)
 		elseif reason == "Line" then
-			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 1.5)
+			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 1.2)
 			if isHuntActive() then
 				setStatusField("Hunt", "Hunting | Refused: Line")
 			end
@@ -2032,22 +2350,24 @@ local function bindHuntListeners()
 			if herdId ~= nil then
 				Runtime.SkipIds[herdId] = now + 2
 			end
-			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 0.4)
+			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 0.25)
 		elseif reason == "Event" then
-			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 1.5)
+			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 1.2)
 			if isHuntActive() then
 				setStatusField("Hunt", "Hunting | Paused (WorldEvent)")
 			end
 		elseif reason == "Loading" then
-			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 1.0)
+			Runtime.NextShotAt = math.max(Runtime.NextShotAt, now + 0.8)
 			if isHuntActive() then
 				setStatusField("Hunt", "Hunting | Refused: Loading")
 			end
 		end
 		if Runtime.RefusalStreak >= 3 then
-			Runtime.InputPauseUntil = math.max(Runtime.InputPauseUntil, now + 3.0)
+			Runtime.InputPauseUntil = math.max(Runtime.InputPauseUntil, now + 2.0)
 			Runtime.RefusalStreak = 0
 		end
+		wakeHuntLoop()
+		wakeTypeLoop()
 	end)
 	table.insert(Runtime.Connections, killConn)
 	table.insert(Runtime.Connections, refusedConn)
@@ -2055,7 +2375,7 @@ local function bindHuntListeners()
 end
 
 local function findBestTarget()
-	local herdView = workspace:FindFirstChild("HerdView")
+	local herdView = ensureHerdViewWatcher()
 	if herdView == nil then
 		return nil, nil, nil, "HerdView missing"
 	end
@@ -2074,6 +2394,21 @@ local function findBestTarget()
 		return nil, nil, nil, "ScopeReach missing"
 	end
 	local selectedAreaIdx = getSelectedScopeAreaIndex()
+	if selectedAreaIdx > 0 and next(Runtime.StageZBoundsCache) == nil then
+		rebuildStageZBoundsCache()
+	end
+	-- Hoist ScopeReach edge Z once per scan instead of calling pcall(scopeReach.canShoot) per pet.
+	local edgeZ = nil
+	if typeof(scopeReach.edge) == "function" and typeof(scopeReach.zoomOf) == "function" then
+		local okZ, zoomVal = pcall(scopeReach.zoomOf, LocalPlayer)
+		if okZ and isFiniteNumber(zoomVal) then
+			local okE, eVal = pcall(scopeReach.edge, zoomVal)
+			if okE and isFiniteNumber(eVal) then
+				edgeZ = eVal
+			end
+		end
+	end
+	local leftX = (herd ~= nil and isFiniteNumber(herd.LeftX)) and herd.LeftX or nil
 	local priority = State.TargetPriority or Defaults.TargetPriority
 	local indexOverride = isIndexHuntOverrideActive()
 	local _, _, hrp = getCharacterParts()
@@ -2087,6 +2422,9 @@ local function findBestTarget()
 	local bestMutRank = -1
 	local bestSize = -1
 	local bestDist = math.huge
+	local hasCatchOdds = herd ~= nil and typeof(herd.catchOdds) == "function"
+	local hasPetsCash = petsMod ~= nil and typeof(petsMod.cash) == "function"
+	local cashArg = { animal = "", scale = 1, mutation = nil }
 	for _, child in ipairs(herdView:GetChildren()) do
 		if not child:IsA("Model") then
 			continue
@@ -2095,25 +2433,17 @@ local function findBestTarget()
 		if herdId == nil or Runtime.PendingIds[herdId] ~= nil or Runtime.SkipIds[herdId] ~= nil then
 			continue
 		end
-		local animalOk, isAnimal = pcall(eggs.isAnimal, child.Name)
-		if not animalOk or isAnimal ~= true then
+		local animalName = child.Name
+		local meta = getAnimalMeta(eggs, animalName)
+		if not meta.isAnimal then
 			continue
 		end
-		local tier = nil
-		local rank = 0
-		if typeof(eggs.tierOf) == "function" then
-			local okTier, t = pcall(eggs.tierOf, child.Name)
-			if okTier and typeof(t) == "string" then
-				tier = t
-				if typeof(eggs.TierRank) == "table" and isFiniteNumber(eggs.TierRank[t]) then
-					rank = eggs.TierRank[t]
-				end
-			end
-		end
+		local tier = meta.tier
+		local rank = meta.rank
 		if not indexOverride and not meetsMinRarity(eggs, tier) then
 			continue
 		end
-		if indexOverride and not Runtime.IndexUnindexed[child.Name] then
+		if indexOverride and not Runtime.IndexUnindexed[animalName] then
 			continue
 		end
 		local hitbox = child:FindFirstChild("Hitbox")
@@ -2129,14 +2459,20 @@ local function findBestTarget()
 		if hitPos == nil or not (isFiniteNumber(hitPos.X) and isFiniteNumber(hitPos.Y) and isFiniteNumber(hitPos.Z)) then
 			continue
 		end
-		if herd ~= nil and isFiniteNumber(herd.LeftX) and math.abs(hitPos.X) > herd.LeftX then
+		if leftX ~= nil and math.abs(hitPos.X) > leftX then
 			continue
 		end
-		local shootOk, canShoot = pcall(scopeReach.canShoot, LocalPlayer, hitPos.Z)
-		if not shootOk or canShoot ~= true then
-			continue
+		if edgeZ ~= nil then
+			if hitPos.Z >= edgeZ then
+				continue
+			end
+		else
+			local shootOk, canShoot = pcall(scopeReach.canShoot, LocalPlayer, hitPos.Z)
+			if not shootOk or canShoot ~= true then
+				continue
+			end
 		end
-		if selectedAreaIdx > 0 and not isTargetInSelectedArea(child, hitPos, scopeReach, eggs, selectedAreaIdx) then
+		if selectedAreaIdx > 0 and not isTargetInSelectedArea(child, hitPos, scopeReach, eggs, selectedAreaIdx, meta) then
 			continue
 		end
 		local sizeVal = child:GetAttribute("Size") or child:GetAttribute("Scale") or 1
@@ -2150,19 +2486,18 @@ local function findBestTarget()
 		end
 		local mutRank = getMutationRank(petsMod, cleanMut)
 		local odds = 1
-		if herd ~= nil and typeof(herd.catchOdds) == "function" then
-			local okOdds, o = pcall(herd.catchOdds, child.Name, numSize, cleanMut)
+		if hasCatchOdds then
+			local okOdds, o = pcall(herd.catchOdds, animalName, numSize, cleanMut)
 			if okOdds and isFiniteNumber(o) then
 				odds = o
 			end
 		end
 		local cash = 0
-		if petsMod ~= nil and typeof(petsMod.cash) == "function" then
-			local okCash, c = pcall(petsMod.cash, {
-				animal = child.Name,
-				scale = numSize,
-				mutation = cleanMut,
-			})
+		if hasPetsCash then
+			cashArg.animal = animalName
+			cashArg.scale = numSize
+			cashArg.mutation = cleanMut
+			local okCash, c = pcall(petsMod.cash, cashArg)
 			if okCash and isFiniteNumber(c) then
 				cash = c
 			end
@@ -2197,14 +2532,14 @@ end
 
 local function fireAtTarget()
 	if Runtime.Unloaded or not isHuntActive() then
-		return 0.25
+		return 0.2
 	end
 	if LocalPlayer:GetAttribute("AfkTraining") == true then
 		setStatusField("Hunt", "Hunting | Leaving AfkStation")
-		return 0.4
+		return 0.3
 	end
 	if LocalPlayer:GetAttribute("TypingHunt") or Runtime.InputOwner == "type" then
-		return 0.3
+		return 0.25
 	end
 	trySkipCutscene()
 	if isWorldEventActive() then
@@ -2214,29 +2549,29 @@ local function fireAtTarget()
 	local _, _, hrp = getCharacterParts()
 	if hrp == nil then
 		setStatusField("Hunt", "Hunting | Waiting character")
-		return 0.5
+		return 0.4
 	end
 	local now = os.clock()
 	pruneIdMap(Runtime.PendingIds, now)
 	pruneIdMap(Runtime.SkipIds, now)
 	if now < Runtime.InputPauseUntil then
 		setStatusField("Hunt", string.format("Cooldown %.1fs", Runtime.InputPauseUntil - now))
-		return math.clamp(Runtime.InputPauseUntil - now, 0.1, 0.4)
+		return math.clamp(Runtime.InputPauseUntil - now, 0.03, 0.3)
 	end
 	if Runtime.InFlight ~= nil then
 		if isInFlightTimedOut(true) then
 			clearInFlight()
 		else
 			setStatusField("Hunt", "Waiting accept")
-			return 0.15
+			return 0.12
 		end
 	end
 	local minGap = getMinInputGap()
 	if now - Runtime.LastInputAt < minGap then
-		return math.clamp(minGap - (now - Runtime.LastInputAt), 0.05, 0.25)
+		return math.clamp(minGap - (now - Runtime.LastInputAt), 0.01, 0.2)
 	end
 	if now < Runtime.NextShotAt then
-		return math.clamp(Runtime.NextShotAt - now, 0.05, 0.25)
+		return math.clamp(Runtime.NextShotAt - now, 0.01, 0.2)
 	end
 	local herd = loadSharedModule("Herd")
 	local scopeReach = loadSharedModule("ScopeReach")
@@ -2254,53 +2589,65 @@ local function fireAtTarget()
 		else
 			setStatusField("Hunt", string.format("Hunting | %s | Caught: %d", rarityTag(), Runtime.CaughtCount))
 		end
-		return 0.25
+		-- Woken instantly by HerdView.ChildAdded when a new pet spawns; 0.35s fallback handles walking pets entering reach.
+		return 0.35
 	end
 	if isTrainPhaseActive() or LocalPlayer:GetAttribute("AfkTraining") == true or LocalPlayer:GetAttribute("TypingHunt") or isWorldEventActive() then
-		return 0.25
+		return 0.2
 	end
 	local _, _, liveHrp = getCharacterParts()
 	if liveHrp == nil then
-		return 0.25
+		return 0.2
 	end
 	if targetModel.Parent == nil or targetModel:GetAttribute("HerdId") ~= herdId then
-		return 0.05
+		return 0.015
 	end
 	local shootCheckOk, inReach = pcall(scopeReach.canShoot, LocalPlayer, hitPos.Z)
 	if not shootCheckOk or inReach ~= true then
-		return 0.05
+		return 0.015
 	end
+	local shotNow = os.clock()
 	Runtime.InputOwner = "shoot"
 	Runtime.InFlight = {
 		kind = "shoot",
 		herdId = herdId,
 		word = targetModel.Name,
-		startedAt = os.clock(),
+		startedAt = shotNow,
 	}
-	Runtime.LastInputAt = os.clock()
+	Runtime.LastInputAt = shotNow
 	fireRemoteSafe("ShotFx", hitPos)
 	local useLucky = State.LuckySwitch == true
 	local shootOk = fireRemoteSafe("HerdShoot", herdId, useLucky)
 	if not shootOk then
 		clearInFlight()
 		setStatusField("Hunt", "Hunting | HerdShoot failed")
-		return 0.5
+		return 0.4
 	end
 	local pendingGap = (herd ~= nil and isFiniteNumber(herd.KillLock)) and math.max(3, herd.KillLock) or 4
-	Runtime.PendingIds[herdId] = now + pendingGap
-	Runtime.NextShotAt = os.clock() + shotCooldown + 0.08
+	Runtime.PendingIds[herdId] = shotNow + pendingGap
+	Runtime.NextShotAt = shotNow + shotCooldown + math.clamp(Runtime.AdaptiveShotMargin or 0.015, 0.01, 0.15)
 	setStatusField("Hunt", string.format("Hunting | %s | Caught: %d", rarityTag(), Runtime.CaughtCount))
-	return 0.05
+	return math.clamp(shotCooldown + (Runtime.AdaptiveShotMargin or 0.015), 0.02, 0.4)
 end
 
 local function waitInterruptibleHunt(myGen, seconds)
+	if seconds <= 0 then
+		return
+	end
+	local function stillValid()
+		return not Runtime.Unloaded and myGen == Runtime.HuntGen and isHuntActive()
+	end
 	local deadline = os.clock() + seconds
-	while not Runtime.Unloaded and myGen == Runtime.HuntGen and isHuntActive() do
+	while stillValid() do
 		local remaining = deadline - os.clock()
 		if remaining <= 0 then
 			break
 		end
-		task.wait(math.min(0.2, remaining))
+		local beforeSeq = Runtime.HuntWakeSeq
+		waitWake(Runtime.HuntWakeSignal, math.min(0.25, remaining), stillValid)
+		if Runtime.HuntWakeSeq ~= beforeSeq then
+			break
+		end
 	end
 end
 
@@ -2308,9 +2655,14 @@ local function resolveTierFromLabel(rawText)
 	if typeof(rawText) ~= "string" or rawText == "" then
 		return nil
 	end
+	local cached = Runtime.TierLabelCache[rawText]
+	if cached ~= nil then
+		return cached ~= false and cached or nil
+	end
 	local cleaned = string.gsub(rawText, "<[^>]->", "")
 	cleaned = string.match(cleaned, "^%s*(.-)%s*$")
 	if cleaned == nil or cleaned == "" then
+		Runtime.TierLabelCache[rawText] = false
 		return nil
 	end
 	local eggs = loadSharedModule("Eggs")
@@ -2318,21 +2670,25 @@ local function resolveTierFromLabel(rawText)
 		return nil
 	end
 	if eggs.TierRank[cleaned] ~= nil then
+		Runtime.TierLabelCache[rawText] = cleaned
 		return cleaned
 	end
 	local lowerCleaned = string.lower(cleaned)
 	if typeof(eggs.TierShown) == "table" then
 		for tierKey, shownText in pairs(eggs.TierShown) do
 			if typeof(shownText) == "string" and string.lower(shownText) == lowerCleaned and eggs.TierRank[tierKey] ~= nil then
+				Runtime.TierLabelCache[rawText] = tierKey
 				return tierKey
 			end
 		end
 	end
 	for tierKey in pairs(eggs.TierRank) do
 		if typeof(tierKey) == "string" and string.lower(tierKey) == lowerCleaned then
+			Runtime.TierLabelCache[rawText] = tierKey
 			return tierKey
 		end
 	end
+	Runtime.TierLabelCache[rawText] = false
 	return nil
 end
 
@@ -2561,9 +2917,13 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 		return false, "cancelled"
 	end
 	-- TypeHunt.onText runs synchronously on Text change.
-	-- If AutoEnter == true and word matched, startEnter already set rootPart.Anchored = true.
+	-- If AutoEnter == true and word matched, startEnter already set rootPart.Anchored = true immediately.
 	if autoEnter then
-		task.wait(0.03)
+		local enteredNow, enterNowWhy = hasTypeStartedEnter(attempt, gui, lens)
+		if enteredNow then
+			return true, "autoenter_" .. tostring(enterNowWhy)
+		end
+		task.wait(0.02)
 		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 			return false, "cancelled"
 		end
@@ -2610,7 +2970,7 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 				box:CaptureFocus()
 			end)
 			if okCap then
-				task.wait(0.02)
+				task.wait(0.015)
 				if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 					return false, "cancelled"
 				end
@@ -2627,7 +2987,10 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 					if not resetOk then
 						return false, "set failed"
 					end
-					task.wait(0.02)
+					if hasTypeStartedEnter(attempt, gui, lens) then
+						return true, "capture_entered"
+					end
+					task.wait(0.015)
 					if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 						return false, "cancelled"
 					end
@@ -2660,7 +3023,7 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 		if vim ~= nil then
 			fired = pcall(function()
 				vim:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
-				task.wait(0.02)
+				task.wait(0.015)
 				vim:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
 			end)
 			method = fired and "return" or "return failed"
@@ -2674,8 +3037,11 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 	-- Verify TypeHunt.startEnter actually triggered (rootPart.Anchored / lens hidden / server reply)
 	-- instead of TypeHunt.miss() (which keeps lens visible and clears box.Text after 0.22s).
 	local verifyDeadline = os.clock() + 0.28
+	local function typeStillValid()
+		return not Runtime.Unloaded and myGen == Runtime.TypeGen and isHuntActive()
+	end
 	while true do
-		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+		if not typeStillValid() then
 			return false, "cancelled"
 		end
 		local entered = hasTypeStartedEnter(attempt, gui, lens)
@@ -2691,7 +3057,7 @@ local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 		if os.clock() >= verifyDeadline then
 			break
 		end
-		task.wait(0.02)
+		waitWake(Runtime.TypeWakeSignal, 0.02, typeStillValid)
 	end
 	if method == "firesignal" then
 		Runtime.TypePreferCaptureFocus = true
@@ -2707,8 +3073,11 @@ local function waitForTypeServerAcceptance(myGen, attempt, gui, lens, box)
 	local releasedAt = 0
 	local cutsceneAt = 0
 	local closedAt = 0
+	local function stillValid()
+		return not Runtime.Unloaded and myGen == Runtime.TypeGen and isHuntActive()
+	end
 	while true do
-		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+		if not stillValid() then
 			return "cancelled", "cancelled"
 		end
 		if isWorldEventActive() then
@@ -2744,7 +3113,7 @@ local function waitForTypeServerAcceptance(myGen, attempt, gui, lens, box)
 			if cutsceneAt == 0 then
 				cutsceneAt = now
 			end
-			if now - cutsceneAt >= 0.15 then
+			if now - cutsceneAt >= 0.12 then
 				attempt.status = "accepted"
 				attempt.serverConfirmed = true
 				attempt.reason = "cutscene"
@@ -2788,7 +3157,43 @@ local function waitForTypeServerAcceptance(myGen, attempt, gui, lens, box)
 			attempt.reason = "server_timeout"
 			return "timeout", "server_timeout"
 		end
-		task.wait(0.025)
+		-- Wakes on the exact frame HerdKill/HerdRefused/ScopePoints/Lens Visible arrives.
+		waitWake(Runtime.TypeWakeSignal, 0.06, stillValid)
+	end
+end
+
+local function ensureLensWatcher(lens)
+	if Runtime.Unloaded or lens == nil or Runtime.LensWatchInst == lens then
+		return
+	end
+	for _, conn in ipairs(Runtime.LensWatchConns) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(Runtime.LensWatchConns)
+	Runtime.LensWatchInst = lens
+	local okV, visConn = pcall(function()
+		return lens:GetPropertyChangedSignal("Visible"):Connect(function()
+			if not Runtime.Unloaded and isHuntActive() then
+				wakeTypeLoop()
+			end
+		end)
+	end)
+	if okV and visConn ~= nil then
+		table.insert(Runtime.LensWatchConns, visConn)
+		table.insert(Runtime.Connections, visConn)
+	end
+	local okD, descConn = pcall(function()
+		return lens.DescendantAdded:Connect(function(inst)
+			if not Runtime.Unloaded and isHuntActive() and inst:IsA("TextLabel") then
+				wakeTypeLoop()
+			end
+		end)
+	end)
+	if okD and descConn ~= nil then
+		table.insert(Runtime.LensWatchConns, descConn)
+		table.insert(Runtime.Connections, descConn)
 	end
 end
 
@@ -2810,7 +3215,10 @@ local function startAutoTypeLoop()
 	end
 	Runtime.TypeTask = task.spawn(function()
 		bindHuntListeners()
-		while not Runtime.Unloaded and myGen == Runtime.TypeGen and isHuntActive() do
+		local function validType()
+			return not Runtime.Unloaded and myGen == Runtime.TypeGen and isHuntActive()
+		end
+		while validType() do
 			local now = os.clock()
 			pruneIdMap(Runtime.TypeSkipWords, now)
 			if LocalPlayer:GetAttribute("AfkTraining") == true or not LocalPlayer:GetAttribute("TypingHunt") then
@@ -2824,7 +3232,7 @@ local function startAutoTypeLoop()
 					Runtime.LastSubmittedAt = 0
 				end
 				setStatusField("Type", "")
-				task.wait(0.35)
+				waitWake(Runtime.TypeWakeSignal, 0.5, validType)
 			else
 				if not Runtime.HuntListenersBound then
 					bindHuntListeners()
@@ -2834,7 +3242,7 @@ local function startAutoTypeLoop()
 				local _, _, typeHrp = getCharacterParts()
 				if gui == nil or lens == nil or box == nil then
 					Runtime.TypeStuckSince = 0
-					task.wait(0.25)
+					waitWake(Runtime.TypeWakeSignal, 0.25, validType)
 				elseif isWorldEventActive() then
 					Runtime.TypeStuckSince = 0
 					clearInFlight()
@@ -2842,12 +3250,13 @@ local function startAutoTypeLoop()
 					Runtime.LastSubmittedAt = 0
 					triggerLeaveTypeHunt(gui)
 					setStatusField("Type", "Typing | Paused (WorldEvent)")
-					task.wait(0.8)
+					waitWake(Runtime.TypeWakeSignal, 0.8, validType)
 				elseif typeHrp ~= nil and typeHrp.Anchored then
 					Runtime.TypeStuckSince = 0
 					setStatusField("Type", "Waiting shot")
-					task.wait(0.2)
+					waitWake(Runtime.TypeWakeSignal, 0.15, validType)
 				elseif not lens.Visible then
+					ensureLensWatcher(lens)
 					if Runtime.TypeStuckSince == 0 then
 						Runtime.TypeStuckSince = now
 					end
@@ -2860,40 +3269,41 @@ local function startAutoTypeLoop()
 						Runtime.LastSubmittedAt = 0
 						triggerLeaveTypeHunt(gui)
 						Runtime.TypeStuckSince = 0
-						task.wait(0.8)
+						waitWake(Runtime.TypeWakeSignal, 0.6, validType)
 					else
 						setStatusField("Type", Runtime.InFlight ~= nil and "Waiting accept" or string.format("Typing | %s | Caught: %d", rarityTag(), Runtime.CaughtCount))
-						task.wait(0.2)
+						waitWake(Runtime.TypeWakeSignal, 0.2, validType)
 					end
 				elseif now < Runtime.InputPauseUntil then
 					Runtime.TypeStuckSince = 0
 					setStatusField("Type", string.format("Cooldown %.1fs", Runtime.InputPauseUntil - now))
-					task.wait(math.clamp(Runtime.InputPauseUntil - now, 0.1, 0.4))
+					waitWake(Runtime.TypeWakeSignal, math.clamp(Runtime.InputPauseUntil - now, 0.03, 0.3), validType)
 				elseif Runtime.InFlight ~= nil then
 					Runtime.TypeStuckSince = 0
 					if isInFlightTimedOut(true) then
 						clearInFlight()
 					else
 						setStatusField("Type", "Waiting accept")
-						task.wait(0.15)
+						waitWake(Runtime.TypeWakeSignal, 0.12, validType)
 					end
 				elseif now - Runtime.LastInputAt < getMinInputGap() then
 					Runtime.TypeStuckSince = 0
-					task.wait(math.clamp(getMinInputGap() - (now - Runtime.LastInputAt), 0.05, 0.2))
+					waitWake(Runtime.TypeWakeSignal, math.clamp(getMinInputGap() - (now - Runtime.LastInputAt), 0.01, 0.2), validType)
 				else
+					ensureLensWatcher(lens)
 					Runtime.TypeStuckSince = 0
 					local word, _, pickErr, wordLabel = findBestLensWord(lens)
 					if word == nil then
 						setStatusField("Type", string.format("Typing | %s | %s", rarityTag(), tostring(pickErr)))
-						task.wait(0.2)
+						waitWake(Runtime.TypeWakeSignal, 0.2, validType)
 					elseif word == Runtime.LastSubmittedWord and (now - Runtime.LastSubmittedAt) < 5.0 then
 						setStatusField("Type", "Waiting accept")
-						task.wait(0.2)
+						waitWake(Runtime.TypeWakeSignal, 0.15, validType)
 					else
 						local cleanWord = string.sub(string.gsub(string.upper(word), "[^A-Z]", ""), 1, 15)
 						if cleanWord == "" then
 							Runtime.TypeSkipWords[word] = now + 2.0
-							task.wait(0.15)
+							waitWake(Runtime.TypeWakeSignal, 0.1, validType)
 						else
 							Runtime.TypeAttemptSeq = Runtime.TypeAttemptSeq + 1
 							local attempt = {
@@ -3362,6 +3772,37 @@ local function bindPetListeners()
 		end
 		if typeof(payload.Pets) == "table" then
 			Runtime.PetsSnapshot = payload.Pets
+			if State.AutoEquipBest then
+				local now = os.clock()
+				if now - (Runtime.LastEquipAutoAt or 0) >= 2.5 then
+					local petsMod = loadSharedModule("Pets")
+					local cap = math.max(tonumber(Runtime.MaxEquipped) or 0, 1)
+					local list = {}
+					for _, p in ipairs(payload.Pets) do
+						if typeof(p) == "table" then
+							table.insert(list, p)
+						end
+					end
+					if #list > 0 then
+						if petsMod ~= nil and typeof(petsMod.byRank) == "function" then
+							pcall(table.sort, list, petsMod.byRank)
+						end
+						local needsEquip = false
+						for i = 1, math.min(cap, #list) do
+							if list[i].Equipped ~= true then
+								needsEquip = true
+								break
+							end
+						end
+						if needsEquip then
+							Runtime.LastEquipAutoAt = now
+							task.spawn(function()
+								fireRemoteSafe("EggAction", "EquipBest")
+							end)
+						end
+					end
+				end
+			end
 		end
 		refreshPetStatus()
 	end)
@@ -3563,6 +4004,7 @@ local function refreshScopeAreaDropdown()
 	if Runtime.Unloaded then
 		return
 	end
+	rebuildStageZBoundsCache()
 	local prevIdx = parseScopeAreaIndex(State.ScopeArea)
 	local refreshed = buildScopeAreaList()
 	local scopeDrop = Runtime.Elements.ScopeArea
@@ -3726,14 +4168,49 @@ local function readCreaturesByStage()
 	if Runtime.CreaturesStageCache ~= nil and Runtime.CreaturesStageNames ~= nil then
 		return Runtime.CreaturesStageCache, Runtime.CreaturesStageNames
 	end
+	local scopeReach = loadSharedModule("ScopeReach")
+	local animalIndex = loadSharedModule("AnimalIndex")
+	local eggs = loadSharedModule("Eggs")
+	local stagesFolder = workspace:FindFirstChild("Stages")
+	local stageCount = #StaticScopeAreas
+	if scopeReach ~= nil and typeof(scopeReach.StageRange) == "table" and #scopeReach.StageRange > 0 then
+		stageCount = math.max(stageCount, #scopeReach.StageRange)
+	end
+	if stagesFolder ~= nil then
+		for _, st in ipairs(stagesFolder:GetChildren()) do
+			local idx = tonumber(string.match(st.Name, "^Stage(%d+)$"))
+			if idx ~= nil and idx > stageCount then
+				stageCount = math.floor(idx)
+			end
+		end
+	end
 	local stageNames = {}
 	local stageIndexByLower = {}
-	for i, entry in ipairs(StaticScopeAreas) do
-		stageNames[i] = entry[2]
-		stageIndexByLower[string.lower(entry[2])] = i
-	end
 	local buckets = {}
-	for i = 1, #StaticScopeAreas do
+	for i = 1, stageCount do
+		local rawName = (StaticScopeAreas[i] ~= nil and StaticScopeAreas[i][2]) or ("Stage " .. tostring(i))
+		local st = stagesFolder ~= nil and stagesFolder:FindFirstChild("Stage" .. tostring(i)) or nil
+		if st ~= nil then
+			local attrName = st:GetAttribute("StageName")
+			if typeof(attrName) == "string" and attrName ~= "" then
+				rawName = attrName
+			end
+		elseif scopeReach ~= nil and typeof(scopeReach.stageName) == "function" then
+			local okN, nVal = pcall(scopeReach.stageName, i)
+			if okN and typeof(nVal) == "string" and nVal ~= "" then
+				rawName = nVal
+			end
+		end
+		local shownName = rawName
+		if animalIndex ~= nil and typeof(animalIndex.shownStage) == "function" then
+			local okF, fVal = pcall(animalIndex.shownStage, rawName)
+			if okF and typeof(fVal) == "string" and fVal ~= "" then
+				shownName = fVal
+			end
+		end
+		stageNames[i] = shownName
+		stageIndexByLower[string.lower(rawName)] = i
+		stageIndexByLower[string.lower(shownName)] = i
 		buckets[i] = {}
 	end
 	local creatures = loadSharedModule("Creatures")
@@ -3744,17 +4221,14 @@ local function readCreaturesByStage()
 			list = res
 		end
 	end
-	if list == nil then
-		local animalIndex = loadSharedModule("AnimalIndex")
-		if animalIndex ~= nil and typeof(animalIndex.stages) == "function" then
-			local okSt, sts = pcall(animalIndex.stages, false)
-			if okSt and typeof(sts) == "table" then
-				list = {}
-				for _, st in ipairs(sts) do
-					if typeof(st) == "table" and typeof(st.Animals) == "table" then
-						for _, a in ipairs(st.Animals) do
-							table.insert(list, a)
-						end
+	if list == nil and animalIndex ~= nil and typeof(animalIndex.stages) == "function" then
+		local okSt, sts = pcall(animalIndex.stages, false)
+		if okSt and typeof(sts) == "table" then
+			list = {}
+			for _, st in ipairs(sts) do
+				if typeof(st) == "table" and typeof(st.Animals) == "table" then
+					for _, a in ipairs(st.Animals) do
+						table.insert(list, a)
 					end
 				end
 			end
@@ -3763,12 +4237,34 @@ local function readCreaturesByStage()
 	if list == nil then
 		return nil, stageNames
 	end
+	local hasHuntedFn = animalIndex ~= nil and typeof(animalIndex.hunted) == "function"
+	local hasStageOfFn = eggs ~= nil and typeof(eggs.stageOf) == "function"
 	for _, animal in ipairs(list) do
 		if typeof(animal) == "table" and typeof(animal.name) == "string" and typeof(animal.stage) == "string" then
-			if animal.tier ~= "Mystery" and animal.tier ~= "Scaled" and not IndexAdminStages[animal.stage] then
-				local mapped = IndexOldToNewStage[animal.stage] or animal.stage
-				local idx = stageIndexByLower[string.lower(mapped)] or stageIndexByLower[string.lower(animal.stage)]
+			local isHunted = true
+			if hasHuntedFn then
+				local okH, hVal = pcall(animalIndex.hunted, animal)
+				if okH and hVal == false then
+					isHunted = false
+				end
+			end
+			if isHunted and animal.tier ~= "Mystery" and animal.tier ~= "Scaled" and not IndexAdminStages[animal.stage] then
+				local idx = nil
+				if hasStageOfFn then
+					local okS, sIdx = pcall(eggs.stageOf, animal.name)
+					if okS and isFiniteNumber(sIdx) and sIdx >= 1 then
+						idx = math.floor(sIdx)
+					end
+				end
+				if idx == nil then
+					local mapped = IndexOldToNewStage[animal.stage] or animal.stage
+					idx = stageIndexByLower[string.lower(mapped)] or stageIndexByLower[string.lower(animal.stage)]
+				end
 				if idx ~= nil then
+					if buckets[idx] == nil then
+						buckets[idx] = {}
+						stageNames[idx] = stageNames[idx] or animal.stage
+					end
 					table.insert(buckets[idx], animal)
 				end
 			end
@@ -4001,8 +4497,9 @@ end
 
 local function getPenUpgradeInfo()
 	local plot = getOwnedFarmPlot()
+	local farmMod = loadSharedModule("Farm")
 	local level = tonumber(LocalPlayer:GetAttribute("FarmLevel")) or 1
-	local maxLevel = 6
+	local maxLevel = (farmMod ~= nil and typeof(farmMod.Prices) == "table" and #farmMod.Prices > 0) and #farmMod.Prices or 6
 	if plot ~= nil then
 		local pLvl = tonumber(plot:GetAttribute("Level"))
 		if isFiniteNumber(pLvl) then
@@ -4010,12 +4507,11 @@ local function getPenUpgradeInfo()
 		end
 		local pMax = tonumber(plot:GetAttribute("MaxLevel"))
 		if isFiniteNumber(pMax) then
-			maxLevel = math.floor(pMax)
+			maxLevel = math.max(maxLevel, math.floor(pMax))
 		end
 	end
 	local nextPrice = nil
 	if level < maxLevel then
-		local farmMod = loadSharedModule("Farm")
 		if farmMod ~= nil and typeof(farmMod.Prices) == "table" and isFiniteNumber(farmMod.Prices[level + 1]) then
 			nextPrice = farmMod.Prices[level + 1]
 		elseif isFiniteNumber(StaticFarmPrices[level + 1]) then
@@ -4100,12 +4596,20 @@ local function getLiveMutationChoices()
 	local out = { "None" }
 	local seen = { None = true }
 	local petsMod = loadSharedModule("Pets")
+	local extraMuts = {}
 	if petsMod ~= nil and typeof(petsMod.Mutations) == "table" then
 		for mName, mult in pairs(petsMod.Mutations) do
 			if typeof(mName) == "string" and mName ~= "" and isFiniteNumber(mult) then
 				MutationRankMap[mName] = mult
+				table.insert(extraMuts, { name = mName, mult = mult })
 			end
 		end
+		table.sort(extraMuts, function(a, b)
+			if a.mult ~= b.mult then
+				return a.mult < b.mult
+			end
+			return a.name < b.name
+		end)
 	end
 	local luck = loadSharedModule("Luck")
 	if luck ~= nil and typeof(luck.Mutations) == "table" and #luck.Mutations > 0 then
@@ -4117,14 +4621,118 @@ local function getLiveMutationChoices()
 				table.insert(out, mName)
 			end
 		end
-		return out
 	end
-	return MutationChoices
+	-- Also include special/event/future server mutations defined in Pets.Mutations (e.g., Frost).
+	for _, entry in ipairs(extraMuts) do
+		if not seen[entry.name] then
+			seen[entry.name] = true
+			table.insert(out, entry.name)
+		end
+	end
+	if #out <= 1 then
+		return MutationChoices
+	end
+	return out
+end
+
+syncLiveGameData = function(showToast)
+	if Runtime.Unloaded or Runtime.SyncInProgress then
+		return
+	end
+	Runtime.SyncInProgress = true
+	local ok, err = pcall(function()
+		table.clear(Runtime.AnimalMetaCache)
+		table.clear(Runtime.TierLabelCache)
+		Runtime.CreaturesStageCache = nil
+		Runtime.CreaturesStageNames = nil
+		rebuildStageZBoundsCache()
+
+		local liveTiers = getLiveMinRarityChoices()
+		MinRarityChoices = liveTiers
+		local minDrop = Runtime.Elements.MinRarity
+		if minDrop ~= nil and typeof(minDrop.Refresh) == "function" and not Runtime.Unloaded then
+			withExecIdentity(function()
+				minDrop:Refresh(liveTiers)
+			end)
+		end
+
+		local liveSizes = getLiveMinSizeChoices()
+		MinSizeChoices = liveSizes
+		local sizeDrop = Runtime.Elements.MinSize
+		if sizeDrop ~= nil and typeof(sizeDrop.Refresh) == "function" and not Runtime.Unloaded then
+			withExecIdentity(function()
+				sizeDrop:Refresh(liveSizes)
+			end)
+		end
+
+		local liveMuts = getLiveMutationChoices()
+		MutationChoices = liveMuts
+		local mutDrop = Runtime.Elements.SelectedMutations
+		if mutDrop ~= nil and typeof(mutDrop.Refresh) == "function" and not Runtime.Unloaded then
+			withExecIdentity(function()
+				mutDrop:Refresh(liveMuts)
+			end)
+		end
+
+		refreshScopeAreaDropdown()
+		local areaCount = math.max(0, #Runtime.ScopeAreaOptions - 1)
+		local tierCount = math.max(0, #MinRarityChoices - 1)
+		local sizeCount = math.max(0, #MinSizeChoices - 1)
+		local mutCount = math.max(0, #MutationChoices - 1)
+		Runtime.SyncCounts = {
+			Areas = areaCount,
+			Tiers = tierCount,
+			Sizes = sizeCount,
+			Mutations = mutCount,
+		}
+		local syncText = string.format(
+			"Server Sync: %d Areas • %d Tiers • %d Sizes • %d Muts (v%s)",
+			areaCount,
+			tierCount,
+			sizeCount,
+			mutCount,
+			SCRIPT_VERSION
+		)
+		safeSetLabel(Runtime.Elements.ServerSyncLabel, syncText, "LastServerSyncText")
+		if showToast then
+			notifyUser("Server Sync Complete", string.format("%d Areas, %d Tiers, %d Sizes, %d Mutations synced", areaCount, tierCount, sizeCount, mutCount), 3)
+		end
+	end)
+	Runtime.SyncInProgress = false
+	if not ok then
+		logRemoteError("syncLiveGameData", err)
+	end
+end
+
+hotReloadScript = function()
+	if Runtime.Unloaded then
+		return
+	end
+	notifyUser("Hot Reload", "Fetching latest v" .. SCRIPT_VERSION .. "+ from GitHub...", 3)
+	task.spawn(function()
+		local okFetch, src = pcall(function()
+			return game:HttpGet(REMOTE_SOURCE_URL .. "?t=" .. tostring(math.floor(os.time())))
+		end)
+		if not okFetch or typeof(src) ~= "string" or #src < 500 then
+			notifyUser("Hot Reload Failed", "Could not download latest script", 4)
+			return
+		end
+		local fn, compileErr = loadstring(src)
+		if typeof(fn) ~= "function" then
+			notifyUser("Hot Reload Failed", "Compile error: " .. string.sub(tostring(compileErr), 1, 60), 4)
+			return
+		end
+		-- The newly loaded script automatically runs Env.HuntHubCleanup() on boot.
+		local okRun, runErr = pcall(fn)
+		if not okRun then
+			warn("HuntHub hot-reload execution failed: " .. tostring(runErr))
+		end
+	end)
 end
 
 local function tryUpgradePen()
 	local now = os.clock()
-	if now - Runtime.LastPenUpgradeAt < 2.0 then
+	if now - Runtime.LastPenUpgradeAt < 1.0 then
 		return
 	end
 	local level, maxLevel, nextPrice = getPenUpgradeInfo()
@@ -4141,7 +4749,7 @@ end
 
 local function tryUpgradeDesk()
 	local now = os.clock()
-	if now - Runtime.LastDeskUpgradeAt < 2.0 then
+	if now - Runtime.LastDeskUpgradeAt < 1.0 then
 		return
 	end
 	local level, maxLevel, nextPrice = getDeskUpgradeInfo()
@@ -4158,7 +4766,7 @@ end
 
 local function tryUpgradeKeyboard()
 	local now = os.clock()
-	if now - Runtime.LastKeyboardUpgradeAt < 2.0 then
+	if now - Runtime.LastKeyboardUpgradeAt < 1.0 then
 		return
 	end
 	local typeShop = loadSharedModule("TypeShop")
@@ -4220,7 +4828,7 @@ end
 
 local function trySmartSellPets(myGen)
 	local now = os.clock()
-	if now - Runtime.LastSellAt < 4.0 then
+	if now - Runtime.LastSellAt < 2.5 then
 		return
 	end
 	if Runtime.MaxEquipped <= 0 or typeof(Runtime.PetsSnapshot) ~= "table" or #Runtime.PetsSnapshot == 0 then
@@ -4291,13 +4899,13 @@ local function trySmartSellPets(myGen)
 		return
 	end
 	Runtime.LastSellAt = now
-	local maxBatch = math.min(#toSell, 15)
+	local maxBatch = math.min(#toSell, 25)
 	for i = 1, maxBatch do
 		if Runtime.Unloaded or myGen ~= Runtime.ExtraGen or not State.AutoSellPets then
 			return
 		end
 		fireRemoteSafe("EggAction", "Sell", toSell[i])
-		task.wait(0.15)
+		task.wait(0.06)
 	end
 end
 
@@ -4466,6 +5074,10 @@ local function resetAllDefaults()
 	Runtime.TypePreferCaptureFocus = false
 	Runtime.LastScopeApplyPts = 0
 	Runtime.LastScopeInfoText = ""
+	Runtime.LastTelemetryText = ""
+	Runtime.LastBestCatchText = ""
+	Runtime.AdaptiveShotMargin = 0.015
+	Runtime.CleanCatchStreak = 0
 	Runtime.NextShotAt = 0
 	Runtime.InputOwner = "none"
 	clearInFlight()
@@ -4495,8 +5107,15 @@ local function resetAllDefaults()
 	safeSetElement(el.AutoOfflineClaim, Defaults.AutoOfflineClaim)
 	safeSetElement(el.AutoFreeChest, Defaults.AutoFreeChest)
 	safeSetElement(el.LuckySwitch, Defaults.LuckySwitch)
+	safeSetElement(el.RareCatchNotify, Defaults.RareCatchNotify)
 	safeSetElement(el.ScopeArea, { Defaults.ScopeArea })
+	safeSetElement(el.UiTheme, { Defaults.UiTheme })
 	safeSetElement(el.AntiAfk, Defaults.AntiAfk)
+	if Runtime.Window ~= nil and typeof(Runtime.Window.ModifyTheme) == "function" then
+		withExecIdentity(function()
+			pcall(Runtime.Window.ModifyTheme, Defaults.UiTheme)
+		end)
+	end
 	Runtime.Resetting = false
 	Runtime.UiMuteDepth = 0
 	if prevLucky ~= Defaults.LuckySwitch then
@@ -4556,6 +5175,20 @@ local function cleanup()
 		return
 	end
 	Runtime.Unloaded = true
+	if Runtime.HuntWakeSignal ~= nil then
+		pcall(function()
+			Runtime.HuntWakeSignal:Fire()
+			Runtime.HuntWakeSignal:Destroy()
+		end)
+		Runtime.HuntWakeSignal = nil
+	end
+	if Runtime.TypeWakeSignal ~= nil then
+		pcall(function()
+			Runtime.TypeWakeSignal:Fire()
+			Runtime.TypeWakeSignal:Destroy()
+		end)
+		Runtime.TypeWakeSignal = nil
+	end
 	Runtime.CycleGen = Runtime.CycleGen + 1
 	Runtime.TrainGen = Runtime.TrainGen + 1
 	Runtime.HuntGen = Runtime.HuntGen + 1
@@ -4581,12 +5214,22 @@ local function cleanup()
 	Runtime.LastScopeStage = 0
 	Runtime.LastScopeApplyPts = 0
 	Runtime.LastScopeInfoText = ""
+	Runtime.LastTelemetryText = ""
+	Runtime.LastBestCatchText = ""
+	Runtime.LastServerSyncText = ""
 	Runtime.LastMutationText = ""
 	Runtime.LastIndexStatus = ""
 	Runtime.EventCheckRunning = false
 	Runtime.AfkZoneCache = nil
 	Runtime.CreaturesStageCache = nil
 	Runtime.CreaturesStageNames = nil
+	Runtime.HerdViewCache = nil
+	Runtime.HerdViewConn = nil
+	Runtime.LensWatchInst = nil
+	table.clear(Runtime.LensWatchConns)
+	table.clear(Runtime.AnimalMetaCache)
+	table.clear(Runtime.StageZBoundsCache)
+	table.clear(Runtime.TierLabelCache)
 	Runtime.VirtualUser = nil
 	Runtime.VirtualInputManager = nil
 	table.clear(WallExcludeBuf)
@@ -4667,6 +5310,7 @@ local function cleanup()
 			warn("HuntHub Rayfield destroy failed: " .. tostring(err))
 		end
 	end
+	Runtime.Window = nil
 	Runtime.Rayfield = nil
 	if Env and Env.HuntHubCleanup == cleanup then
 		Env.HuntHubCleanup = nil
@@ -4694,11 +5338,12 @@ end
 Runtime.Rayfield = Rayfield
 
 local Window = Rayfield:CreateWindow({
-	Name = "Hunt Hub",
+	Name = "Hunt Hub v" .. SCRIPT_VERSION,
 	Icon = 0,
-	LoadingTitle = "Hunt Hub",
-	LoadingSubtitle = "Hunt • Index • Pets",
+	LoadingTitle = "Hunt Hub v" .. SCRIPT_VERSION,
+	LoadingSubtitle = "Turbo Engine • Live Server Sync",
 	ShowText = "Hunt Hub",
+	Theme = State.UiTheme,
 	DisableRayfieldPrompts = false,
 	DisableBuildWarnings = true,
 	ConfigurationSaving = {
@@ -4708,6 +5353,7 @@ local Window = Rayfield:CreateWindow({
 	},
 	KeySystem = false,
 })
+Runtime.Window = Window
 
 local HuntTab = Window:CreateTab("Hunt", 0)
 local IndexTab = Window:CreateTab("Index", 0)
@@ -4718,8 +5364,10 @@ local SettingsTab = Window:CreateTab("Settings", 0)
 
 local ScopeAreaChoices = buildScopeAreaList()
 
-HuntTab:CreateSection("Live Status")
+HuntTab:CreateSection("Live Dashboard")
 Runtime.Elements.StatusLabel = HuntTab:CreateLabel("Status: Idle")
+Runtime.Elements.TelemetryLabel = HuntTab:CreateLabel("Caught: 0 (0.0/m) | Typed: 0 | Uptime: 00m 00s")
+Runtime.Elements.BestCatchLabel = HuntTab:CreateLabel("Best Catch: None yet")
 
 HuntTab:CreateSection("Automation")
 Runtime.Elements.AutoCycle = HuntTab:CreateToggle({
@@ -5107,6 +5755,54 @@ Runtime.Elements.LuckySwitch = ExtrasTab:CreateToggle({
 	end),
 })
 
+Runtime.Elements.RareCatchNotify = ExtrasTab:CreateToggle({
+	Name = "Rare & Best Catch Alerts",
+	CurrentValue = State.RareCatchNotify,
+	Flag = "RareCatchNotify",
+	Callback = safeCallback("RareCatchNotify", function(value)
+		if isUiMuted() then
+			return
+		end
+		State.RareCatchNotify = value == true
+	end),
+})
+
+SettingsTab:CreateSection("Appearance")
+Runtime.Elements.UiTheme = SettingsTab:CreateDropdown({
+	Name = "UI Theme",
+	Options = ThemeChoices,
+	CurrentOption = { State.UiTheme },
+	MultipleOptions = false,
+	Flag = "UiTheme",
+	Callback = safeCallback("UiTheme", function(option)
+		if isUiMuted() then
+			return
+		end
+		local chosen = validateChoice(option, ThemeChoices, Defaults.UiTheme)
+		State.UiTheme = chosen
+		if Runtime.Window ~= nil and typeof(Runtime.Window.ModifyTheme) == "function" then
+			withExecIdentity(function()
+				pcall(Runtime.Window.ModifyTheme, chosen)
+			end)
+		end
+	end),
+})
+
+SettingsTab:CreateSection("Server Sync & Updates")
+Runtime.Elements.ServerSyncLabel = SettingsTab:CreateLabel("Server Sync: Syncing...")
+SettingsTab:CreateButton({
+	Name = "Resync Live Game Data",
+	Callback = safeCallback("ResyncGameData", function()
+		task.spawn(syncLiveGameData, true)
+	end),
+})
+SettingsTab:CreateButton({
+	Name = "Hot-Reload Latest Script (GitHub)",
+	Callback = safeCallback("HotReloadScript", function()
+		hotReloadScript()
+	end),
+})
+
 SettingsTab:CreateSection("Protection")
 Runtime.Elements.AntiAfk = SettingsTab:CreateToggle({
 	Name = "Anti-AFK",
@@ -5160,11 +5856,55 @@ local connOk2, respawnConn = pcall(function()
 			table.clear(WallExcludeBuf)
 			WallRayParams.FilterDescendantsInstances = {}
 			clearInFlight()
+			wakeHuntLoop()
+			wakeTypeLoop()
 		end
 	end)
 end)
 if connOk2 and respawnConn ~= nil then
 	table.insert(Runtime.Connections, respawnConn)
+end
+
+local okTypeAttr, typeAttrConn = pcall(function()
+	return LocalPlayer:GetAttributeChangedSignal("TypingHunt"):Connect(function()
+		if not Runtime.Unloaded then
+			wakeTypeLoop()
+			wakeHuntLoop()
+		end
+	end)
+end)
+if okTypeAttr and typeAttrConn ~= nil then
+	table.insert(Runtime.Connections, typeAttrConn)
+end
+
+local okMoneyAttr, moneyAttrConn = pcall(function()
+	return LocalPlayer:GetAttributeChangedSignal("Money"):Connect(function()
+		if Runtime.Unloaded then
+			return
+		end
+		if not (State.AutoPenUpgrade or State.AutoDeskUpgrade or State.AutoKeyboard) then
+			return
+		end
+		local now = os.clock()
+		if now - (Runtime.LastMoneyTriggerAt or 0) < 0.6 then
+			return
+		end
+		Runtime.LastMoneyTriggerAt = now
+		task.spawn(function()
+			if State.AutoPenUpgrade then
+				tryUpgradePen()
+			end
+			if State.AutoDeskUpgrade then
+				tryUpgradeDesk()
+			end
+			if State.AutoKeyboard then
+				tryUpgradeKeyboard()
+			end
+		end)
+	end)
+end)
+if okMoneyAttr and moneyAttrConn ~= nil then
+	table.insert(Runtime.Connections, moneyAttrConn)
 end
 
 for _, attrName in ipairs({ "WeatherOverride", "WeatherOverrideUntil", "WorldEventActive" }) do
@@ -5185,6 +5925,9 @@ for _, attrName in ipairs({ "UnlockedAnimals", "ScopePoints" }) do
 	local okIdx, idxConn = pcall(function()
 		return LocalPlayer:GetAttributeChangedSignal(attrName):Connect(function()
 			if not Runtime.Unloaded then
+				if attrName == "ScopePoints" then
+					wakeTypeLoop()
+				end
 				task.spawn(function()
 					if attrName == "ScopePoints" then
 						local scopeReach = loadSharedModule("ScopeReach")
@@ -5249,7 +5992,7 @@ local function bindStagesWatcher(stagesFolder)
 		return stagesFolder.ChildAdded:Connect(function(child)
 			if not Runtime.Unloaded then
 				watchStageForFog(child)
-				task.spawn(refreshScopeAreaDropdown)
+				task.spawn(syncLiveGameData, false)
 			end
 		end)
 	end)
@@ -5267,12 +6010,26 @@ do
 			return workspace.ChildAdded:Connect(function(child)
 				if not Runtime.Unloaded and child.Name == "Stages" then
 					bindStagesWatcher(child)
-					task.spawn(refreshScopeAreaDropdown)
+					task.spawn(syncLiveGameData, false)
 				end
 			end)
 		end)
 		if okWs and wsConn ~= nil then
 			table.insert(Runtime.Connections, wsConn)
+		end
+	end
+	local sharedFolder = ReplicatedStorage:FindFirstChild("Shared")
+	if sharedFolder ~= nil then
+		local okSh, shConn = pcall(function()
+			return sharedFolder.ChildAdded:Connect(function()
+				if not Runtime.Unloaded then
+					table.clear(Runtime.SharedFailAt)
+					task.spawn(syncLiveGameData, false)
+				end
+			end)
+		end)
+		if okSh and shConn ~= nil then
+			table.insert(Runtime.Connections, shConn)
 		end
 	end
 end
@@ -5292,33 +6049,7 @@ end
 
 startStatusRenderer()
 task.spawn(requestPetSync)
-do
-	local liveTiers = getLiveMinRarityChoices()
-	MinRarityChoices = liveTiers
-	local minDrop = Runtime.Elements.MinRarity
-	if minDrop ~= nil and typeof(minDrop.Refresh) == "function" and not Runtime.Unloaded then
-		withExecIdentity(function()
-			minDrop:Refresh(liveTiers)
-		end)
-	end
-	local liveSizes = getLiveMinSizeChoices()
-	MinSizeChoices = liveSizes
-	local sizeDrop = Runtime.Elements.MinSize
-	if sizeDrop ~= nil and typeof(sizeDrop.Refresh) == "function" and not Runtime.Unloaded then
-		withExecIdentity(function()
-			sizeDrop:Refresh(liveSizes)
-		end)
-	end
-	local liveMuts = getLiveMutationChoices()
-	MutationChoices = liveMuts
-	local mutDrop = Runtime.Elements.SelectedMutations
-	if mutDrop ~= nil and typeof(mutDrop.Refresh) == "function" and not Runtime.Unloaded then
-		withExecIdentity(function()
-			mutDrop:Refresh(liveMuts)
-		end)
-	end
-	refreshScopeAreaDropdown()
-end
+syncLiveGameData(false)
 task.spawn(function()
 	local ok, err = pcall(refreshIndexPlan, false)
 	if not ok then
@@ -5335,7 +6066,13 @@ end)
 if not cfgOk then
 	warn("HuntHub LoadConfiguration failed: " .. tostring(cfgErr))
 end
+if Runtime.Window ~= nil and typeof(Runtime.Window.ModifyTheme) == "function" and State.UiTheme ~= Defaults.UiTheme then
+	withExecIdentity(function()
+		pcall(Runtime.Window.ModifyTheme, State.UiTheme)
+	end)
+end
 updateScopeInfoLabel()
+updateTelemetryLabels()
 
 if State.AutoHuntEvent and not Runtime.Unloaded then
 	task.spawn(syncEventHuntState)
