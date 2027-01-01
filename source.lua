@@ -5482,6 +5482,7 @@ if Env then
 	Env.HuntHubCleanup = cleanup
 end
 
+(function()
 local loadOk, Rayfield = pcall(function()
 	local source = game:HttpGet("https://sirius.menu/rayfield")
 	local fn, compileErr = loadstring(source)
@@ -6225,3 +6226,4 @@ if State.AntiAfk and not Runtime.Unloaded then
 		setAntiAfk(true)
 	end)
 end
+end)()
