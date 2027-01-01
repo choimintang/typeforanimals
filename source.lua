@@ -243,6 +243,7 @@ local Runtime = {
 	PendingIds = {},
 	SkipIds = {},
 	TypeSkipWords = {},
+	TypeAcceptedLabels = setmetatable({}, { __mode = "k" }),
 	ClickedTaps = setmetatable({}, { __mode = "k" }),
 	PetsSnapshot = {},
 	MaxEquipped = 0,
@@ -250,6 +251,9 @@ local Runtime = {
 	TypeSubmitCount = 0,
 	BoostClickCount = 0,
 	TypeStuckSince = 0,
+	TypeAttemptSeq = 0,
+	TypeAutoSubmitObserved = false,
+	TypePreferCaptureFocus = false,
 	NextShotAt = 0,
 	InputOwner = "none",
 	InFlight = nil,
@@ -805,6 +809,20 @@ local function meetsSelectedMutations(mutVal)
 	return State.SelectedMutations[mutVal] == true
 end
 
+local function isShotCutscenePlaying()
+	if Runtime.Unloaded then
+		return false
+	end
+	local cutscene = loadClientModule("ShotCutscene")
+	if cutscene ~= nil and typeof(cutscene.isPlaying) == "function" then
+		local okPlay, resPlay = pcall(cutscene.isPlaying)
+		if okPlay and resPlay == true then
+			return true
+		end
+	end
+	return false
+end
+
 local function trySkipCutscene()
 	if Runtime.Unloaded then
 		return false
@@ -817,14 +835,7 @@ local function trySkipCutscene()
 	if cutscene == nil then
 		return false
 	end
-	local playing = false
-	if typeof(cutscene.isPlaying) == "function" then
-		local okPlay, resPlay = pcall(cutscene.isPlaying)
-		if okPlay and resPlay == true then
-			playing = true
-		end
-	end
-	if not playing then
+	if not isShotCutscenePlaying() then
 		return false
 	end
 	if typeof(cutscene.cancel) == "function" then
@@ -1677,6 +1688,7 @@ local function stopHuntAndTypeLoops()
 	pruneIdMap(Runtime.PendingIds, now)
 	pruneIdMap(Runtime.SkipIds, now)
 	table.clear(Runtime.TypeSkipWords)
+	Runtime.TypeAcceptedLabels = setmetatable({}, { __mode = "k" })
 	stopWalkNow()
 	setStatusField("Hunt", "")
 	setStatusField("Type", "")
@@ -1828,33 +1840,60 @@ local function bindHuntListeners()
 			Runtime.PendingIds[herdId] = nil
 			Runtime.SkipIds[herdId] = nil
 		end
-		if Runtime.InFlight ~= nil then
-			if (herdId ~= nil and Runtime.InFlight.herdId == herdId) or killerUserId == LocalPlayer.UserId then
+		if killerUserId == LocalPlayer.UserId then
+			local inf = Runtime.InFlight
+			if inf ~= nil then
+				inf.status = "accepted"
+				inf.serverConfirmed = true
+				inf.reason = "HerdKill"
+				inf.resolvedAt = os.clock()
+				if herdId ~= nil and inf.herdId == nil then
+					inf.herdId = herdId
+				end
 				clearInFlight()
 			end
-		end
-		if killerUserId == LocalPlayer.UserId and typeof(animalName) == "string" then
-			Runtime.CaughtCount = Runtime.CaughtCount + 1
-			Runtime.RefusalStreak = 0
-			Runtime.LastSubmittedWord = ""
-			Runtime.LastSubmittedAt = 0
-			task.spawn(trySkipCutscene)
+			if typeof(animalName) == "string" then
+				Runtime.CaughtCount = Runtime.CaughtCount + 1
+				Runtime.RefusalStreak = 0
+				Runtime.LastSubmittedWord = ""
+				Runtime.LastSubmittedAt = 0
+				task.spawn(trySkipCutscene)
+			end
+		elseif herdId ~= nil and Runtime.InFlight ~= nil and Runtime.InFlight.herdId == herdId then
+			local inf = Runtime.InFlight
+			inf.status = "refused"
+			inf.reason = "Stolen"
+			inf.resolvedAt = os.clock()
+			clearInFlight()
 		end
 	end)
 	local refusedConn = herdRefused.OnClientEvent:Connect(function(herdId, reason)
 		if Runtime.Unloaded then
 			return
 		end
+		local wasPendingShoot = herdId ~= nil and Runtime.PendingIds[herdId] ~= nil
 		if herdId ~= nil then
 			Runtime.PendingIds[herdId] = nil
 		end
-		if Runtime.InFlight ~= nil and (herdId == nil or Runtime.InFlight.herdId == nil or Runtime.InFlight.herdId == herdId) then
-			if Runtime.InFlight.kind == "type" and typeof(Runtime.InFlight.word) == "string" and Runtime.InFlight.word ~= "" then
-				Runtime.TypeSkipWords[Runtime.InFlight.word] = os.clock() + 3.0
+		local inf = Runtime.InFlight
+		if inf ~= nil then
+			local matchesInFlight = false
+			if inf.kind == "type" then
+				matchesInFlight = not wasPendingShoot
+			else
+				matchesInFlight = (herdId == nil or inf.herdId == nil or inf.herdId == herdId)
 			end
-			clearInFlight()
-			Runtime.LastSubmittedWord = ""
-			Runtime.LastSubmittedAt = 0
+			if matchesInFlight then
+				inf.status = "refused"
+				inf.reason = typeof(reason) == "string" and reason or "Refused"
+				inf.resolvedAt = os.clock()
+				if inf.kind == "type" and typeof(inf.word) == "string" and inf.word ~= "" and reason ~= "Wait" then
+					Runtime.TypeSkipWords[inf.word] = os.clock() + 3.0
+				end
+				clearInFlight()
+				Runtime.LastSubmittedWord = ""
+				Runtime.LastSubmittedAt = 0
+			end
 		end
 		if typeof(reason) ~= "string" then
 			return
@@ -2183,14 +2222,64 @@ local function getTypeHuntRefs()
 	return nil, nil, nil
 end
 
+local function extractLensWord(raw)
+	if typeof(raw) ~= "string" or raw == "" then
+		return nil, nil
+	end
+	local stripped = string.gsub(raw, "<[^>]->", "")
+	stripped = string.match(stripped, "^%s*(.-)%s*$") or ""
+	if stripped == "" or string.find(stripped, "\240\159\148\146", 1, true) ~= nil then
+		return nil, nil
+	end
+	if string.find(stripped, "[^A-Za-z]") ~= nil then
+		return nil, nil
+	end
+	local word = string.upper(stripped)
+	if TypeIgnoreWords[word] then
+		return nil, nil
+	end
+	local len = #word
+	if len < 3 or len > 15 then
+		return nil, nil
+	end
+	return word, stripped
+end
+
+local function isWordStillOnLens(lens, targetWord, targetLabel)
+	if lens == nil or lens.Parent == nil or not lens.Visible then
+		return false
+	end
+	if targetLabel ~= nil and targetLabel.Parent ~= nil and targetLabel:IsDescendantOf(lens) and isGuiChainVisible(targetLabel, lens) then
+		local okText, raw = pcall(function()
+			return targetLabel.Text
+		end)
+		if okText then
+			local w = extractLensWord(raw)
+			if w == targetWord then
+				return true
+			end
+		end
+	end
+	for _, inst in ipairs(lens:GetDescendants()) do
+		if inst:IsA("TextLabel") and isGuiChainVisible(inst, lens) then
+			local w = extractLensWord(inst.Text)
+			if w == targetWord then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 local function findBestLensWord(lens)
 	local eggs = loadSharedModule("Eggs")
 	if State.MinRarity ~= "Any" and (eggs == nil or typeof(eggs.TierRank) ~= "table") then
-		return nil, nil, "Eggs.TierRank missing"
+		return nil, nil, "Eggs.TierRank missing", nil
 	end
 	local tierRankTable = (eggs ~= nil and typeof(eggs.TierRank) == "table") and eggs.TierRank or nil
 	local bestWord = nil
 	local bestTier = nil
+	local bestLabel = nil
 	local bestRank = -1
 	local bestIsCurrent = false
 	local bestLen = math.huge
@@ -2199,33 +2288,21 @@ local function findBestLensWord(lens)
 		if not inst:IsA("TextLabel") or not isGuiChainVisible(inst, lens) then
 			continue
 		end
-		local raw = inst.Text
-		if typeof(raw) ~= "string" or raw == "" then
-			continue
-		end
-		local stripped = string.gsub(raw, "<[^>]->", "")
-		stripped = string.match(stripped, "^%s*(.-)%s*$") or ""
-		if stripped == "" or string.find(stripped, "\240\159\148\146", 1, true) ~= nil then
+		local word, stripped = extractLensWord(inst.Text)
+		if word == nil then
 			continue
 		end
 		if resolveTierFromLabel(stripped) ~= nil then
 			continue
 		end
-		if string.find(stripped, "[^A-Za-z]") ~= nil then
-			continue
-		end
-		local word = string.upper(stripped)
-		if TypeIgnoreWords[word] then
-			continue
-		end
-		local len = #word
-		if len < 3 or len > 15 then
+		if Runtime.TypeAcceptedLabels[inst] == word then
 			continue
 		end
 		local skipUntil = Runtime.TypeSkipWords[word]
 		if skipUntil ~= nil and now < skipUntil then
 			continue
 		end
+		local len = #word
 		local parent = inst.Parent
 		local isCurrent = parent ~= nil and parent:IsA("GuiObject") and parent.ZIndex >= 5
 		local tier = nil
@@ -2266,76 +2343,191 @@ local function findBestLensWord(lens)
 		if better then
 			bestWord = word
 			bestTier = tier
+			bestLabel = inst
 			bestRank = rank
 			bestIsCurrent = isCurrent
 			bestLen = len
 		end
 	end
 	if bestWord == nil then
-		return nil, nil, "No matching word"
+		return nil, nil, "No matching word", nil
 	end
-	return bestWord, bestTier, nil
+	return bestWord, bestTier, nil, bestLabel
 end
 
-local function submitWordToTypeHunt(myGen, gui, lens, box, word)
+local function hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, ignoreBoxEmpty)
+	if attempt.status ~= "pending" or Runtime.CaughtCount > attempt.caughtBefore then
+		return true, attempt.status ~= "pending" and attempt.status or "accepted"
+	end
+	if gui.Parent == nil or not gui.Enabled or not LocalPlayer:GetAttribute("TypingHunt") then
+		return true, "closed"
+	end
+	if lens.Parent == nil or not lens.Visible then
+		return true, "lens_hidden"
+	end
+	local _, _, postHrp = getCharacterParts()
+	if postHrp ~= nil and postHrp.Anchored then
+		return true, "enterClip"
+	end
+	if isShotCutscenePlaying() then
+		return true, "cutscene"
+	end
+	if not ignoreBoxEmpty then
+		local okText, curText = pcall(function()
+			return box.Parent ~= nil and box.Text or ""
+		end)
+		if okText and typeof(curText) == "string" and (curText == "" or curText ~= cleanWord) then
+			return true, "box_cleared"
+		end
+	end
+	if not isWordStillOnLens(lens, attempt.word, attempt.label) then
+		return true, "word_gone"
+	end
+	return false, nil
+end
+
+local function submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
 	if gui.Parent == nil or not gui.Enabled or lens.Parent == nil or not lens.Visible then
 		return false, "closed"
 	end
-	local cleanWord = string.sub(string.gsub(string.upper(word), "[^A-Z]", ""), 1, 15)
 	if cleanWord == "" then
 		return false, "invalid"
 	end
 	local _, _, hrp = getCharacterParts()
-	if hrp ~= nil and hrp.Anchored then
+	if (hrp ~= nil and hrp.Anchored) or isShotCutscenePlaying() then
 		return false, "busy"
 	end
 	local autoEnter = LocalPlayer:GetAttribute("AutoEnter") == true
-	if box.Text == cleanWord then
-		if autoEnter then
-			return false, "duplicate"
+	local okCur, curText = pcall(function()
+		return box.Text
+	end)
+	if not okCur or typeof(curText) ~= "string" then
+		curText = ""
+	end
+	if curText == cleanWord and (autoEnter or Runtime.TypeAutoSubmitObserved) then
+		pcall(function()
+			box.Text = ""
+		end)
+		task.wait(0.03)
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+			return false, "cancelled"
 		end
-	else
+		local alreadyConsumed, whyConsumed = hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, true)
+		if alreadyConsumed then
+			return false, whyConsumed == "closed" and "closed" or "busy"
+		end
+		curText = ""
+	end
+	if curText ~= cleanWord then
 		local setOk = pcall(function()
 			box.Text = cleanWord
 		end)
 		if not setOk then
 			return false, "set failed"
 		end
-		task.wait(0.08)
+		attempt.submittedAt = os.clock()
+		Runtime.LastInputAt = attempt.submittedAt
 	end
 	if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
 		return false, "cancelled"
 	end
-	local _, _, postHrp = getCharacterParts()
-	if autoEnter or (postHrp ~= nil and postHrp.Anchored) or gui.Parent == nil or not gui.Enabled or lens.Parent == nil or not lens.Visible or box.Text == "" then
-		return true, autoEnter and "autoenter" or "accepted"
+	if autoEnter then
+		return true, "autoenter"
+	end
+	local pollWindow = Runtime.TypeAutoSubmitObserved and 0.35 or 0.14
+	local pollDeadline = os.clock() + pollWindow
+	while true do
+		local consumed, why = hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, false)
+		if consumed then
+			if why == "accepted" or why == "enterClip" or why == "lens_hidden" or why == "cutscene" or why == "box_cleared" then
+				Runtime.TypeAutoSubmitObserved = true
+			end
+			return true, "autosubmit_" .. tostring(why)
+		end
+		if os.clock() >= pollDeadline then
+			break
+		end
+		task.wait(0.02)
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+			return false, "cancelled"
+		end
+	end
+	Runtime.TypeAutoSubmitObserved = false
+	if not isWordStillOnLens(lens, attempt.word, attempt.label) then
+		return false, "word_gone"
 	end
 	if box.TextEditable then
 		if box:IsFocused() then
 			local ok = pcall(function()
 				box:ReleaseFocus(true)
 			end)
+			if ok then
+				attempt.submittedAt = os.clock()
+				Runtime.LastInputAt = attempt.submittedAt
+			end
 			return ok, ok and "releasefocus" or "releasefocus failed"
 		end
-		if typeof(firesignal) == "function" then
+		if not Runtime.TypePreferCaptureFocus and typeof(firesignal) == "function" then
 			local ok = pcall(firesignal, box.FocusLost, true)
 			if ok then
+				attempt.submittedAt = os.clock()
+				Runtime.LastInputAt = attempt.submittedAt
 				return true, "firesignal"
 			end
 		end
 		local okCap = pcall(function()
 			box:CaptureFocus()
-			task.wait(0.02)
-			if box.Text ~= cleanWord then
-				box.Text = cleanWord
-				task.wait(0.02)
-			end
-			box:ReleaseFocus(true)
 		end)
-		return okCap, okCap and "capture_release" or "capture_release failed"
+		if okCap then
+			task.wait(0.02)
+			if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+				return false, "cancelled"
+			end
+			local preConsumed, preWhy = hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, true)
+			if preConsumed then
+				return true, "capture_" .. tostring(preWhy)
+			end
+			local okPostT, postText = pcall(function()
+				return box.Text
+			end)
+			if not okPostT or postText ~= cleanWord then
+				local resetOk = pcall(function()
+					box.Text = cleanWord
+				end)
+				if not resetOk then
+					return false, "set failed"
+				end
+				attempt.submittedAt = os.clock()
+				Runtime.LastInputAt = attempt.submittedAt
+				task.wait(0.05)
+				if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+					return false, "cancelled"
+				end
+				local postConsumed, postWhy = hasTypeClientConsumed(attempt, gui, lens, box, cleanWord, false)
+				if postConsumed then
+					if postWhy == "accepted" or postWhy == "enterClip" or postWhy == "lens_hidden" or postWhy == "cutscene" or postWhy == "box_cleared" then
+						Runtime.TypeAutoSubmitObserved = true
+					end
+					return true, "capture_autosubmit_" .. tostring(postWhy)
+				end
+			end
+			local relOk = pcall(function()
+				box:ReleaseFocus(true)
+			end)
+			if relOk then
+				attempt.submittedAt = os.clock()
+				Runtime.LastInputAt = attempt.submittedAt
+			end
+			return relOk, relOk and "capture_release" or "capture_release failed"
+		end
+		return false, "capture_release failed"
 	end
 	if typeof(firesignal) == "function" then
 		local ok = pcall(firesignal, box.FocusLost, true)
+		if ok then
+			attempt.submittedAt = os.clock()
+			Runtime.LastInputAt = attempt.submittedAt
+		end
 		return ok, ok and "firesignal" or "firesignal failed"
 	end
 	local vim = Runtime.VirtualInputManager
@@ -2354,9 +2546,112 @@ local function submitWordToTypeHunt(myGen, gui, lens, box, word)
 			task.wait(0.02)
 			vim:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
 		end)
+		if ok then
+			attempt.submittedAt = os.clock()
+			Runtime.LastInputAt = attempt.submittedAt
+		end
 		return ok, ok and "return" or "return failed"
 	end
 	return false, "no submit method"
+end
+
+local function waitForTypeServerAcceptance(myGen, attempt, gui, lens, box, cleanWord)
+	local waitStart = os.clock()
+	local baseTimeout = 1.6
+	local consumedTimeout = 3.2
+	local clipGrace = 0.35
+	local goneGrace = 0.35
+	local clipSeenAt = 0
+	local clipReason = nil
+	local wordGoneAt = 0
+	local boxCleared = false
+	while true do
+		if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+			return "cancelled", "cancelled"
+		end
+		if LocalPlayer:GetAttribute("AfkTraining") == true or not LocalPlayer:GetAttribute("TypingHunt") then
+			return "cancelled", "left_typehunt"
+		end
+		if isWorldEventActive() then
+			return "cancelled", "world_event"
+		end
+		if attempt.status == "accepted" or Runtime.CaughtCount > attempt.caughtBefore then
+			attempt.status = "accepted"
+			attempt.serverConfirmed = true
+			return "accepted", attempt.reason or "HerdKill"
+		end
+		if attempt.status == "refused" then
+			return "refused", attempt.reason or "HerdRefused"
+		end
+		local now = os.clock()
+		local _, _, curHrp = getCharacterParts()
+		local anchored = curHrp ~= nil and curHrp.Anchored
+		local guiClosed = gui.Parent == nil or not gui.Enabled
+		local lensHidden = lens.Parent == nil or not lens.Visible
+		local cutscene = isShotCutscenePlaying()
+		local okText, txt = pcall(function()
+			return box.Parent ~= nil and box.Text or ""
+		end)
+		if okText and typeof(txt) == "string" and (txt == "" or txt ~= cleanWord) then
+			boxCleared = true
+		end
+		local onLens = (not guiClosed and not lensHidden) and isWordStillOnLens(lens, attempt.word, attempt.label) or false
+		local curScopePts = tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0
+		if curScopePts > attempt.scopePointsBefore and (boxCleared or anchored or lensHidden or cutscene or not onLens) then
+			attempt.status = "accepted"
+			attempt.serverConfirmed = true
+			attempt.reason = "ScopePoints"
+			return "accepted", "ScopePoints"
+		end
+		if guiClosed and not anchored and not cutscene and not boxCleared then
+			return "cancelled", "gui_closed"
+		end
+		if anchored or lensHidden or guiClosed or cutscene then
+			if clipSeenAt == 0 then
+				clipSeenAt = now
+				clipReason = anchored and "enterClip" or (cutscene and "cutscene" or (lensHidden and "lens_hidden" or "gui_closed"))
+			end
+			if cutscene then
+				task.spawn(trySkipCutscene)
+			end
+			if now - clipSeenAt >= clipGrace then
+				attempt.status = "accepted"
+				attempt.serverConfirmed = true
+				attempt.reason = clipReason or "enterClip"
+				return "accepted", attempt.reason
+			end
+		elseif clipSeenAt ~= 0 then
+			attempt.status = "accepted"
+			attempt.serverConfirmed = true
+			attempt.reason = clipReason or "enterClip"
+			return "accepted", attempt.reason
+		end
+		if not onLens and not guiClosed and not lensHidden then
+			if wordGoneAt == 0 then
+				wordGoneAt = now
+			end
+			if now - wordGoneAt >= goneGrace then
+				if boxCleared then
+					attempt.status = "accepted"
+					attempt.serverConfirmed = true
+					attempt.reason = "word_consumed"
+					return "accepted", "word_consumed"
+				end
+				attempt.status = "gone"
+				attempt.reason = "word_gone"
+				return "gone", "word_gone"
+			end
+		else
+			wordGoneAt = 0
+		end
+		local limit = boxCleared and consumedTimeout or baseTimeout
+		if now - waitStart >= limit then
+			attempt.status = "timeout"
+			attempt.reason = boxCleared and "server_timeout" or "unaccepted"
+			return "timeout", attempt.reason
+		end
+		task.wait(0.025)
+	end
 end
 
 local function startAutoTypeLoop()
@@ -2369,10 +2664,14 @@ local function startAutoTypeLoop()
 		if Runtime.InputOwner == "type" then
 			Runtime.InputOwner = "none"
 		end
+		if Runtime.InFlight ~= nil and Runtime.InFlight.kind == "type" then
+			clearInFlight()
+		end
 		setStatusField("Type", "")
 		return
 	end
 	Runtime.TypeTask = task.spawn(function()
+		bindHuntListeners()
 		while not Runtime.Unloaded and myGen == Runtime.TypeGen and isHuntActive() do
 			local now = os.clock()
 			pruneIdMap(Runtime.TypeSkipWords, now)
@@ -2389,6 +2688,9 @@ local function startAutoTypeLoop()
 				setStatusField("Type", "")
 				task.wait(0.35)
 			else
+				if not Runtime.HuntListenersBound then
+					bindHuntListeners()
+				end
 				Runtime.InputOwner = "type"
 				local gui, lens, box = getTypeHuntRefs()
 				local _, _, typeHrp = getCharacterParts()
@@ -2442,7 +2744,7 @@ local function startAutoTypeLoop()
 					task.wait(math.clamp(getMinInputGap() - (now - Runtime.LastInputAt), 0.05, 0.2))
 				else
 					Runtime.TypeStuckSince = 0
-					local word, _, pickErr = findBestLensWord(lens)
+					local word, _, pickErr, wordLabel = findBestLensWord(lens)
 					if word == nil then
 						setStatusField("Type", string.format("Typing | %s | %s", rarityTag(), tostring(pickErr)))
 						task.wait(0.2)
@@ -2450,32 +2752,127 @@ local function startAutoTypeLoop()
 						setStatusField("Type", "Waiting accept")
 						task.wait(0.2)
 					else
-						Runtime.InFlight = {
-							kind = "type",
-							herdId = nil,
-							word = word,
-							startedAt = now,
-						}
-						Runtime.LastInputAt = now
-						Runtime.LastSubmittedWord = word
-						Runtime.LastSubmittedAt = now
-						setStatusField("Type", "Typing " .. word)
-						local accepted, msg = submitWordToTypeHunt(myGen, gui, lens, box, word)
-						if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
-							break
-						end
-						if accepted then
-							Runtime.TypeSubmitCount = Runtime.TypeSubmitCount + 1
-							Runtime.TypeSkipWords[word] = os.clock() + 5.0
-							setStatusField("Type", "Waiting accept")
-							task.wait(0.2)
+						local cleanWord = string.sub(string.gsub(string.upper(word), "[^A-Z]", ""), 1, 15)
+						if cleanWord == "" then
+							Runtime.TypeSkipWords[word] = now + 2.0
+							task.wait(0.15)
 						else
-							clearInFlight()
-							if msg ~= "cancelled" and msg ~= "busy" then
-								Runtime.TypeSkipWords[word] = os.clock() + 1.5
-								task.wait(0.25)
+							Runtime.TypeAttemptSeq = Runtime.TypeAttemptSeq + 1
+							local attempt = {
+								id = Runtime.TypeAttemptSeq,
+								kind = "type",
+								herdId = nil,
+								word = word,
+								label = wordLabel,
+								startedAt = now,
+								submittedAt = now,
+								caughtBefore = Runtime.CaughtCount,
+								scopePointsBefore = tonumber(LocalPlayer:GetAttribute("ScopePoints")) or 0,
+								status = "pending",
+								reason = nil,
+								resolvedAt = 0,
+								serverConfirmed = false,
+							}
+							Runtime.InFlight = attempt
+							Runtime.LastInputAt = now
+							Runtime.LastSubmittedWord = word
+							Runtime.LastSubmittedAt = now
+							setStatusField("Type", "Typing " .. word)
+							local sent, submitMethod = submitWordToTypeHunt(myGen, attempt, gui, lens, box, cleanWord)
+							if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+								if Runtime.InFlight == attempt then
+									clearInFlight()
+								end
+								break
+							end
+							if not sent then
+								if Runtime.InFlight == attempt then
+									clearInFlight()
+								end
+								Runtime.LastSubmittedWord = ""
+								Runtime.LastSubmittedAt = 0
+								if submitMethod ~= "cancelled" and submitMethod ~= "busy" then
+									Runtime.TypeSkipWords[word] = os.clock() + 1.5
+									task.wait(0.2)
+								else
+									task.wait(0.15)
+								end
 							else
-								task.wait(0.2)
+								setStatusField("Type", "Waiting accept: " .. word)
+								local verdict, verdictReason = waitForTypeServerAcceptance(myGen, attempt, gui, lens, box, cleanWord)
+								if Runtime.Unloaded or myGen ~= Runtime.TypeGen or not isHuntActive() then
+									if Runtime.InFlight == attempt then
+										clearInFlight()
+									end
+									break
+								end
+								if Runtime.InFlight == attempt then
+									clearInFlight()
+								end
+								if verdict == "accepted" then
+									Runtime.TypeSubmitCount = Runtime.TypeSubmitCount + 1
+									Runtime.LastSubmittedWord = ""
+									Runtime.LastSubmittedAt = 0
+									if wordLabel ~= nil then
+										Runtime.TypeAcceptedLabels[wordLabel] = word
+									end
+									Runtime.TypeSkipWords[word] = os.clock() + 2.5
+									setStatusField("Type", string.format("Accepted %s | Caught: %d", word, Runtime.CaughtCount))
+									task.wait(0.05)
+								elseif verdict == "refused" then
+									if verdictReason ~= "Wait" then
+										Runtime.TypeSkipWords[word] = os.clock() + 3.0
+									end
+									if box.Parent ~= nil then
+										local okT, curT = pcall(function()
+											return box.Text
+										end)
+										if okT and curT == cleanWord then
+											pcall(function()
+												box.Text = ""
+											end)
+										end
+									end
+									setStatusField("Type", "Typing | Refused: " .. tostring(verdictReason))
+									task.wait(0.15)
+								elseif verdict == "gone" then
+									Runtime.LastSubmittedWord = ""
+									Runtime.LastSubmittedAt = 0
+									Runtime.TypeSkipWords[word] = os.clock() + 1.0
+									if box.Parent ~= nil then
+										local okT, curT = pcall(function()
+											return box.Text
+										end)
+										if okT and curT == cleanWord then
+											pcall(function()
+												box.Text = ""
+											end)
+										end
+									end
+									setStatusField("Type", string.format("Typing | %s | Caught: %d", rarityTag(), Runtime.CaughtCount))
+									task.wait(0.08)
+								elseif verdict == "timeout" then
+									Runtime.LastSubmittedWord = ""
+									Runtime.LastSubmittedAt = 0
+									if submitMethod == "firesignal" and verdictReason == "unaccepted" then
+										Runtime.TypePreferCaptureFocus = true
+									end
+									Runtime.TypeSkipWords[word] = os.clock() + (verdictReason == "server_timeout" and 3.0 or 1.5)
+									if box.Parent ~= nil then
+										local okT, curT = pcall(function()
+											return box.Text
+										end)
+										if okT and curT == cleanWord then
+											pcall(function()
+												box.Text = ""
+											end)
+										end
+									end
+									setStatusField("Type", "Typing | " .. (verdictReason == "server_timeout" and "No server reply" or "Not accepted"))
+									task.wait(0.2)
+								else
+									task.wait(0.1)
+								end
 							end
 						end
 					end
@@ -3845,7 +4242,10 @@ local function resetAllDefaults()
 	table.clear(Runtime.PendingIds)
 	table.clear(Runtime.SkipIds)
 	table.clear(Runtime.TypeSkipWords)
+	Runtime.TypeAcceptedLabels = setmetatable({}, { __mode = "k" })
 	Runtime.TypeStuckSince = 0
+	Runtime.TypeAutoSubmitObserved = false
+	Runtime.TypePreferCaptureFocus = false
 	Runtime.NextShotAt = 0
 	Runtime.InputOwner = "none"
 	clearInFlight()
@@ -3978,6 +4378,8 @@ local function cleanup()
 	table.clear(Runtime.IndexMissingTiers)
 	Runtime.IndexMissingPreview = ""
 	Runtime.TypeStuckSince = 0
+	Runtime.TypeAutoSubmitObserved = false
+	Runtime.TypePreferCaptureFocus = false
 	Runtime.InputOwner = "none"
 	clearInFlight()
 	Runtime.LastInputAt = 0
@@ -4012,6 +4414,7 @@ local function cleanup()
 	table.clear(Runtime.PendingIds)
 	table.clear(Runtime.SkipIds)
 	table.clear(Runtime.TypeSkipWords)
+	Runtime.TypeAcceptedLabels = setmetatable({}, { __mode = "k" })
 	table.clear(Runtime.PetsSnapshot)
 	table.clear(Runtime.ScopeAreaMap)
 	table.clear(Runtime.ScopeAreaOptions)
